@@ -33,3 +33,7 @@ scripts/sweep.sh results/x4_defaillants.csv 100 --modules 5 --robots 10 --think 
 a=(); for l in 0 0.1 0.2 0.3 0.5; do for rel in 0 1; do for r in strict need; do
   a+=(-- --regime $r --loss $l --reliable $rel); done; done; done
 scripts/sweep.sh results/x6_registre.csv 100 --modules 5 --robots 10 --think 30 --defect 0.2 "${a[@]}"
+
+# X3 — échéances serrées : δ de 15 à 120 s (accès de 5 à 15 s, fermeture 2 s, Δ_pan 5 s)
+a=(); for d in 15 20 30 45 60 120; do for r in strict need avis; do a+=(-- --regime $r --delta $d); done; done
+scripts/sweep.sh results/x3_echeances.csv 100 --modules 5 --robots 10 --think 30 "${a[@]}"
