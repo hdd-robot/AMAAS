@@ -114,6 +114,92 @@ static std::vector<int> neighbours(int k) {
     return v;
 }
 
+// ── Planification : locale au module, avec cache ───────────────────────────
+//
+// Un robot planifie dans le module de son tiroir (T tiroirs, noms locaux
+// t0..t{T-1}) : le plan ne touche que ce tiroir et ses voisins. S-Planner
+// étant déterministe, ses réponses sont mémorisées par requête ; le cache ne
+// change aucun résultat, seulement le temps de calcul.
+
+static std::string lname(int k) { return tname(k % G.P.tiroirs); }
+
+static std::vector<std::string> moduleState(int k, int forced_open = -1) {
+    const int T = G.P.tiroirs, base = (k / T) * T;
+    std::vector<std::string> st{"(ferme bord)"};
+    for (int j = 0; j < T; ++j) {
+        const bool op = G.env[base + j].open || base + j == forced_open;
+        st.push_back(std::string(op ? "(ouvert " : "(ferme ") + tname(j) + ")");
+        st.push_back("(voisins " + (j > 0 ? tname(j - 1) : std::string("bord")) + " " + tname(j) + " " +
+                     (j + 1 < T ? tname(j + 1) : std::string("bord")) + ")");
+    }
+    return st;
+}
+
+/** « (ouvrir t1 t0 t2) » local → global (décalage du module). */
+static std::string toGlobal(const std::string& step, int base) {
+    std::string out, tok;
+    auto flush = [&] {
+        if (tok.size() > 1 && tok[0] == 't' && std::all_of(tok.begin() + 1, tok.end(), ::isdigit))
+            out += tname(std::stoi(tok.substr(1)) + base);
+        else out += tok;
+        tok.clear();
+    };
+    for (char c : step) {
+        if (c == ' ' || c == '(' || c == ')') { flush(); out += c; } else tok += c;
+    }
+    flush();
+    return out;
+}
+
+static std::string joinKey(std::initializer_list<const std::vector<std::string>*> parts) {
+    std::string k;
+    for (auto* v : parts) { for (auto& x : *v) { k += x; k += ' '; } k += '|'; }
+    return k;
+}
+
+struct PlanCache {
+    std::map<std::string, std::optional<std::vector<std::string>>> solve;
+    std::map<std::string, std::vector<std::size_t>> removable;
+    std::map<std::string, bool> valid;
+} PC;
+
+static std::optional<std::vector<std::string>> planLocal(const std::vector<std::string>& state,
+                                                         const std::vector<std::string>& goal) {
+    const std::string key = joinKey({&state, &goal});
+    auto it = PC.solve.find(key);
+    if (it != PC.solve.end()) return it->second;
+    Query q; q.state = state; q.goal = goal;
+    PddlPlanner::SolveOptions so; so.heuristic = "hff";
+    auto plan = G.planner->solve(q, so);
+    std::optional<std::vector<std::string>> r;
+    if (plan.solved()) r = plan.steps;
+    PC.solve.emplace(key, r);
+    return r;
+}
+
+static std::vector<std::size_t> removableLocal(const std::vector<std::string>& plan,
+                                               const std::vector<std::string>& state,
+                                               const std::vector<std::string>& goal) {
+    const std::string key = joinKey({&plan, &state, &goal});
+    auto it = PC.removable.find(key);
+    if (it != PC.removable.end()) return it->second;
+    Query q; q.state = state; q.goal = goal;
+    auto r = G.planner->analyze(plan, q).removableSteps();
+    PC.removable.emplace(key, r);
+    return r;
+}
+
+static bool validLocal(const std::vector<std::string>& plan, const std::vector<std::string>& state,
+                       const std::vector<std::string>& goal) {
+    const std::string key = joinKey({&plan, &state, &goal});
+    auto it = PC.valid.find(key);
+    if (it != PC.valid.end()) return it->second;
+    Query q; q.state = state; q.goal = goal;
+    const bool v = G.planner->validate(plan, q).valid;
+    PC.valid.emplace(key, v);
+    return v;
+}
+
 // ── Moniteur : état normatif de référence ───────────────────────────────────
 
 struct Monitor {
@@ -406,29 +492,17 @@ ProposeResponder::Decision Offers::evaluateProposal(const ACLMessage& p) {
         void action() override {
             if (!res_) {
                 const int k = k_; const us w = r_->cur_w;
-                std::vector<std::string> state;
-                for (int j = 0; j < int(G.env.size()); ++j)
-                    state.push_back(((j == k || G.env[j].open) ? "(ouvert " : "(ferme ") + tname(j) + ")");
+                const std::vector<std::string> state = moduleState(k, k);   // k sera ouvert
                 AsyncOptions o;
                 o.sim_duration = laws::uniform(std::chrono::microseconds(us(G.P.plan_lo_ms * MS)),
                                                std::chrono::microseconds(us(G.P.plan_hi_ms * MS)));
                 o.label = "plan-acceptation";
                 res_ = runAsync([k, w, state]() -> us {
-                    std::vector<std::string> st = state;
-                    st.push_back("(ferme bord)");
-                    for (int j = 0; j < int(G.env.size()); ++j) {
-                        auto v = neighbours(j);
-                        const std::string g = (j % G.P.tiroirs > 0) ? tname(j - 1) : "bord";
-                        const std::string dd = (j % G.P.tiroirs + 1 < G.P.tiroirs) ? tname(j + 1) : "bord";
-                        st.push_back("(voisins " + g + " " + tname(j) + " " + dd + ")");
-                    }
-                    Query q; q.state = st;
-                    q.goal = std::vector<std::string>{"(accede " + tname(k) + ")", "(ferme " + tname(k) + ")"};
-                    PddlPlanner::SolveOptions so; so.heuristic = "hff";
-                    auto plan = G.planner->solve(q, so);
-                    if (!plan.solved()) return -1;
+                    const std::vector<std::string> goal{"(accede " + lname(k) + ")", "(ferme " + lname(k) + ")"};
+                    auto plan = planLocal(state, goal);
+                    if (!plan) return -1;
                     us wcet = 0;
-                    for (auto& s : plan.steps) {
+                    for (auto& s : *plan) {
                         if (s.rfind("(acceder", 0) == 0) wcet += w;
                         else if (s.rfind("(fermer", 0) == 0) wcet += us(G.P.c_close * SEC);
                         else wcet += us(G.P.c_open * SEC);
@@ -552,17 +626,6 @@ private:
         return true;
     }
 
-    std::vector<std::string> stateLiterals() const {
-        std::vector<std::string> st{"(ferme bord)"};
-        for (int j = 0; j < int(G.env.size()); ++j) {
-            st.push_back((G.env[j].open ? "(ouvert " : "(ferme ") + tname(j) + ")");
-            const std::string g = (j % G.P.tiroirs > 0) ? tname(j - 1) : "bord";
-            const std::string d = (j % G.P.tiroirs + 1 < G.P.tiroirs) ? tname(j + 1) : "bord";
-            st.push_back("(voisins " + g + " " + tname(j) + " " + d + ")");
-        }
-        return st;
-    }
-
     void startPlan() {
         const us t = nowUs();
         G.wait_s += double(t - wait_start_) / SEC;
@@ -574,23 +637,22 @@ private:
         my_oblig_ = -1;
         for (auto& [id, h] : r_->held) if (h.k == cur_.k && K.oblig == id) my_oblig_ = id;
         const bool debtor = !K.open || my_oblig_ >= 0;
-        const std::string tk = tname(cur_.k);
-        Query q; q.state = stateLiterals();
+        const std::string tk = lname(cur_.k);
+        const int base = (cur_.k / G.P.tiroirs) * G.P.tiroirs;
+        const std::vector<std::string> state = moduleState(cur_.k);
         std::vector<std::string> own{"(accede " + tk + ")"};
         std::vector<std::string> goal = own;
         if (debtor) goal.push_back("(ferme " + tk + ")");
-        q.goal = goal;
-        PddlPlanner::SolveOptions so; so.heuristic = "hff";
-        auto plan = G.planner->solve(q, so);
-        if (!plan.solved()) { std::cerr << "pas de plan pour " << tk << "\n"; std::exit(2); }
-        steps_ = plan.steps; step_ = -1; step_end_ = t; ro_ = -1;
-        state0_ = *q.state; own_ = own;
-        if (debtor) {
-            Query qo; qo.state = q.state; qo.goal = own;
-            auto an = G.planner->analyze(steps_, qo);            // test (R1)–(R3)
-            for (std::size_t i = 0; i < an.steps.size(); ++i)
-                if (an.steps[i].removable && an.steps[i].action == "(fermer " + tk + ")") ro_ = int(i);
-        }
+        auto plan = planLocal(state, goal);
+        if (!plan) { std::cerr << "pas de plan pour " << tname(cur_.k) << "\n"; std::exit(2); }
+        local_ = *plan;
+        steps_.clear();
+        for (auto& st : local_) steps_.push_back(toGlobal(st, base));
+        step_ = -1; step_end_ = t; ro_ = -1;
+        state0_ = state; own_ = own;
+        if (debtor)                                              // test (R1)–(R3)
+            for (std::size_t i : removableLocal(local_, state, own))
+                if (local_[i] == "(fermer " + tk + ")") ro_ = int(i);
         // instant prévu de l'acquittement (t_α)
         if (ro_ >= 0) {
             us ta = t;
@@ -660,10 +722,9 @@ private:
             return false;
         }
         // (A1) : le plan tronqué reste exécutable et atteint le but propre.
-        std::vector<std::string> trunc(steps_.begin(), steps_.begin() + ro_);
-        trunc.insert(trunc.end(), steps_.begin() + ro_ + 1, steps_.end());
-        Query q; q.state = state0_; q.goal = own_;
-        if (!G.planner->validate(trunc, q).valid) ++G.a1_fail;
+        std::vector<std::string> trunc(local_.begin(), local_.begin() + ro_);
+        trunc.insert(trunc.end(), local_.begin() + ro_ + 1, local_.end());
+        if (!validLocal(trunc, state0_, own_)) ++G.a1_fail;
         if (G.mon->isDebtor(id, r_->name_)) ++G.illegit;   // troncature sans décharge
         ++G.truncations;
         if (h.offer) h.offer->cancel();
@@ -717,7 +778,7 @@ private:
     TaskSpec cur_{};
     bool finished_ = false, need_sent_ = false, blocked_deg_ = false;
     us wait_start_ = 0, last_ = 0, step_end_ = 0, ta_ = 0;
-    std::vector<std::string> steps_, state0_, own_;
+    std::vector<std::string> steps_, local_, state0_, own_;
     std::vector<int> taken_;
     int step_ = -1, ro_ = -1;
     long my_oblig_ = -1;
@@ -837,7 +898,7 @@ int main(int argc, char** argv) {
 
     const int nT = P.modules * P.tiroirs;
     G.env.assign(nT, Drawer{});
-    G.planner = PddlPlanner::fromStrings(domainPddl(), problemPddl(nT));
+    G.planner = PddlPlanner::fromStrings(domainPddl(), problemPddl(P.tiroirs));
     Monitor mon; G.mon = &mon;
 
     SimExecutor::Options o;
