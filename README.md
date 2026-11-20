@@ -85,9 +85,9 @@ results/        traces JSONL et tableaux (non versionné)
 | X2 | QR4, QR5 | pertes de 0 à 50 % | R = 0 ; U croît, W tend vers le strict |
 | X3 | QR5 | marge d − t − WCET | R = 0 ; moins de transferts |
 | X4 | QR4 | pannes au-delà de Δ_pan, violations de H6 | R > 0, chaque rupture imputée au bon débiteur |
-| X5 | QR5 | proportion de magasiniers (distributeur) | B supérieur au strict |
+| X5 | QR5 | proportion de magasiniers (distributeur, `BIN=distrib_sim`) | B supérieur au strict |
 | X6 | QR3 | avec ou sans registre public | le tiers identifie le débiteur avec registre, pas sans |
 | X7 | QR2 | garde complète, optimiste ou paresseuse | R = 0 seulement avec la garde complète |
 
 Protocole : 100 graines par configuration, moyenne et IC à 95 %, mêmes
-graines pour tous les régimes, traces conservées.
+graines pour tous les régimes ; toute exécution est rejouable à partir de sa graine.

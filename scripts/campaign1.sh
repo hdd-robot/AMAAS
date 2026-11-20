@@ -53,3 +53,13 @@ scripts/sweep.sh "$OUT"/x4c_intrus.csv 100 "${EXTRA[@]}" --modules 5 --robots 10
 # X4d — sensibilité à Δ_pan sous pannes de 20 s
 a=(); for dp in 5 10 20 30; do for r in strict need; do a+=(-- --regime $r --fault-rate 6 --fault-dur 20 --dpan $dp); done; done
 scripts/sweep.sh "$OUT"/x4d_dpan.csv 100 "${EXTRA[@]}" --modules 5 --robots 10 --think 30 "${a[@]}"
+
+# X5 — distributeur : 10 agents dont m magasiniers (scénario pessimiste seulement)
+if [[ ${#EXTRA[@]} -eq 0 ]]; then
+  a=(); for r in strict need avis; do a+=(-- --regime $r); done
+  for m in 2 4 6 8; do
+    BIN=distrib_sim scripts/sweep.sh "$OUT"/x5_m$m.csv 100 --magasiniers $m --ouvriers $((10 - m)) "${a[@]}"
+  done
+  { head -1 "$OUT"/x5_m2.csv; for m in 2 4 6 8; do tail -n +2 "$OUT"/x5_m$m.csv; done; } > "$OUT"/x5_distrib.csv
+  rm "$OUT"/x5_m?.csv
+fi
