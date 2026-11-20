@@ -68,6 +68,10 @@ struct Params {
     double lambda_ms = 500;            // anticipation de l'avis
     std::string calib;                 // préfixe des mesures de calibrage (lois empiriques)
     double defect = 0;                 // proportion de robots non coopératifs (X4)
+    double fault_rate_h = 0;           // pannes par heure et par robot (X4, H2)
+    double fault_dur_s = 0;            // durée d'une panne
+    double intrus = 0;                 // probabilité d'intrusion à la remise (X4, H6)
+    double intrus_dur_s = 30;          // durée d'occupation par l'intrus
     bool reliable = false;             // mises à jour du registre acquittées et réémises (X6)
     double retx_ms = 200;              // délai de réémission
 };
@@ -90,7 +94,14 @@ struct Drawer {
 };
 
 /** Ce qu'un robot voit physiquement d'un autre (attend-il ce tiroir ?) ; défaillance pour le moniteur. */
-struct RobotView { bool waiting = false; int cur_k = -1; bool defector = false; };
+struct RobotView {
+    bool waiting = false; int cur_k = -1; bool defector = false;
+    std::vector<std::pair<std::int64_t, std::int64_t>> down;   // pannes [début, fin)
+    bool downDuring(std::int64_t a, std::int64_t b) const {
+        for (auto& w : down) if (w.first < b && w.second > a) return true;
+        return false;
+    }
+};
 
 struct Monitor;
 class Registre;
@@ -103,6 +114,8 @@ struct Ctx {
     Registre* reg = nullptr;
     std::shared_ptr<PddlPlanner> planner;
     std::optional<laws::DelayLaw> plan_law;                 // durée de décision
+    std::optional<random::Rng> intrus_rng;
+    long intrusions = 0, faults = 0;
     std::map<std::string, const RobotView*> robots;   // pour la remise du tiroir
     // compteurs physiques
     long opens = 0, closes = 0, tasks_arrived = 0, tasks_done = 0;
@@ -212,9 +225,11 @@ static bool validLocal(const std::vector<std::string>& plan, const std::vector<s
 // ── Moniteur : état normatif de référence ───────────────────────────────────
 
 struct Monitor {
-    struct Ob { int k; std::string origin, deb; us t, d; bool pending = true; };
+    struct Ob { int k; std::string origin, deb; us t, d; bool pending = true; bool intruded = false;
+                std::vector<std::string> chain; };   // débiteurs successifs
     std::vector<Ob> obs;
-    long transfers = 0, redundant = 0, ruptures = 0, imputed_ok = 0, ruptures_defector = 0, origin_ok = 0;
+    long transfers = 0, redundant = 0, ruptures = 0, imputed_ok = 0, ruptures_defector = 0, origin_ok = 0,
+         ruptures_faulty = 0, ruptures_intruded = 0, ruptures_chain_faulty = 0;
     double margin_s = 0; long acquitted = 0;
     // E : intégrale du nombre d'obligations portées par un autre que leur auteur
     double e_integral = 0; long nonorigin = 0; us e_last = 0;
@@ -227,7 +242,7 @@ struct Monitor {
         if (!o.pending) return;          // déjà acquittée : sans effet
         eTick();
         const bool before = o.deb != o.origin;
-        o.deb = to; ++transfers;
+        o.deb = to; o.chain.push_back(to); ++transfers;
         const bool after = o.deb != o.origin;
         nonorigin += int(after) - int(before);
     }
@@ -361,6 +376,7 @@ long Monitor::create(const std::string& who, int k) {
     eTick();
     const us t = nowUs();
     Ob o{k, who, who, t, t + us(G.P.delta_s * SEC)};
+    o.chain.push_back(who);
     obs.push_back(o);
     const long id = long(obs.size()) - 1;
     G.sim->schedule(time::fromMicros(o.d), [this, id] { check(id); });
@@ -373,6 +389,23 @@ void Monitor::check(long id) {
     ++ruptures;
     auto it = G.robots.find(o.deb);
     if (it != G.robots.end() && it->second->defector) ++ruptures_defector;
+    if (it != G.robots.end() && it->second->downDuring(o.t, o.d)) ++ruptures_faulty;   // débiteur tombé en panne
+    for (auto& c : o.chain) {                                    // un débiteur de la chaîne en panne
+        auto jt = G.robots.find(c);
+        if (jt != G.robots.end() && jt->second->downDuring(o.t, o.d)) { ++ruptures_chain_faulty; break; }
+    }
+    if (o.intruded) ++ruptures_intruded;
+    if (std::getenv("XP_DEBUG")) {
+        std::cerr << "rupture o" << id << " t=" << o.t / 1e6 << " d=" << o.d / 1e6 << " chaîne :";
+        for (auto& c : o.chain) {
+            std::cerr << " " << c;
+            auto jt = G.robots.find(c);
+            if (jt != G.robots.end())
+                for (auto& w : jt->second->down)
+                    if (w.first < o.d && w.second > o.t) std::cerr << " [panne " << w.first / 1e6 << "–" << w.second / 1e6 << "]";
+        }
+        std::cerr << "\n";
+    }
     if (G.reg->debtorOf(id) == o.deb) ++imputed_ok;
     if (o.origin == o.deb) ++origin_ok;           // sans registre : le tiers désigne l'auteur visible   // le registre désigne le bon débiteur
 }
@@ -431,6 +464,29 @@ public:
             tasks.push_back({us(t * SEC), k, us(w * SEC)});
         }
         G.tasks_arrived += long(tasks.size());   // tâches générées
+        if (G.P.fault_rate_h > 0) {
+            random::Rng fr = random::Rng::derive(G.P.seed, "panne-" + n);
+            double tf = 0;
+            const double horizon = G.P.arrivals_s + 10 * G.P.delta_s;
+            for (;;) {
+                tf += -3600.0 / G.P.fault_rate_h * std::log(fr.uniform01OpenLow());
+                if (tf >= horizon) break;
+                down.push_back({us(tf * SEC), us((tf + G.P.fault_dur_s) * SEC)});
+                tf += G.P.fault_dur_s;
+                ++G.faults;
+            }
+        }
+    }
+    /** Fin d'une action physique commencée en t, durée d : suspendue pendant les pannes. */
+    us advance(us t, us d) const {
+        us cur = t, rem = d;
+        for (auto& w : down) {
+            if (w.second <= cur) continue;
+            if (w.first >= cur + rem) break;
+            if (w.first > cur) rem -= w.first - cur;
+            cur = w.second;
+        }
+        return cur + rem;
     }
     void setup() override;
 
@@ -623,7 +679,7 @@ public:
             ++step_;
             if (step_ >= int(steps_.size())) { endTask(); return; }
             if (step_ == ro_ && truncate()) { endTask(); return; }
-            step_end_ = t + duration(steps_[step_]);
+            step_end_ = r_->advance(t, duration(steps_[step_]));
             sendAvisIfDue();
             blockUntilStep();
             return;
@@ -787,6 +843,20 @@ private:
                 if (it != G.robots.end() && it->second->waiting && it->second->cur_k == k) to = handover_;
             }
             D.user = to;
+            if (!to.empty() && G.P.intrus > 0 && G.intrus_rng->bernoulli(G.P.intrus)) {
+                // H6 violée : un intrus occupe le tiroir avant que le successeur,
+                // qui a accepté l'obligation, ne puisse exécuter son plan.
+                D.user = "intrus";
+                if (D.oblig >= 0) G.mon->obs[D.oblig].intruded = true;
+                ++G.intrusions;
+                G.sim->schedule(time::fromMicros(nowUs() + us(G.P.intrus_dur_s * SEC)), [k, to] {
+                    Drawer& Dk = G.env[k];
+                    if (Dk.user != "intrus") return;
+                    auto it = G.robots.find(to);
+                    Dk.user = (it != G.robots.end() && it->second->waiting && it->second->cur_k == k) ? to : "";
+                    G.notify();
+                });
+            }
         }
         handover_.clear();
         if (G.P.regime == Regime::Avis)
@@ -948,7 +1018,7 @@ static void header() {
     std::cout << "seed,regime,guard,modules,tiroirs,robots,think_s,delta_s,loss,"
                  "tasks_arrived,tasks_done,opens,closes,obligations,transfers,truncations,"
                  "redundant,ruptures,imputed_ok,illegit,a1_fail,degraded_s,wait_s,"
-                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock,defect,ruptures_defector,defector_skips,reliable,origin_ok,calib\n";
+                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock,defect,ruptures_defector,defector_skips,reliable,origin_ok,calib,fault_rate_h,fault_dur_s,faults,ruptures_faulty,intrus,intrusions,ruptures_intruded,ruptures_chain_faulty,dpan_s\n";
 }
 
 int main(int argc, char** argv) {
@@ -974,6 +1044,10 @@ int main(int argc, char** argv) {
         else if (a == "--lambda")   P.lambda_ms = std::stod(v);
         else if (a == "--calib")    P.calib = v;
         else if (a == "--defect")   P.defect = std::stod(v);
+        else if (a == "--fault-rate") P.fault_rate_h = std::stod(v);
+        else if (a == "--fault-dur")  P.fault_dur_s = std::stod(v);
+        else if (a == "--intrus")     P.intrus = std::stod(v);
+        else if (a == "--intrus-dur") P.intrus_dur_s = std::stod(v);
         else if (a == "--reliable") P.reliable = std::stoi(v) != 0;
         else if (a == "--trace")    trace = v;
         else { std::cerr << "option inconnue " << a << "\n"; return 1; }
@@ -1015,6 +1089,7 @@ int main(int argc, char** argv) {
     // Les ⌊defect·N⌉ premiers robots sont non coopératifs.
     const int nd = int(std::lround(P.defect * P.robots));
     for (int i = 0; i < nd && i < P.robots; ++i) robots[i]->defector = true;
+    G.intrus_rng.emplace(random::Rng::derive(P.seed, "intrus"));
     for (auto& r : robots) G.robots[r->name_] = r.get();
     for (auto& r : robots) sim.add(*r);
     sim.run();
@@ -1045,6 +1120,7 @@ int main(int argc, char** argv) {
               << G.a1_fail << ',' << G.degraded_s << ',' << G.wait_s << ','
               << (end_s > 0 ? mon.e_integral / end_s : 0) << ','
               << (mon.acquitted ? mon.margin_s / mon.acquitted : 0) << ','
-              << st.sent << ',' << st.dropped << ',' << end_s << ',' << stuck << ',' << deadlock << ',' << P.defect << ',' << mon.ruptures_defector << ',' << G.defector_skips << ',' << P.reliable << ',' << mon.origin_ok << ',' << (P.calib.empty() ? 0 : 1) << '\n';
+              << st.sent << ',' << st.dropped << ',' << end_s << ',' << stuck << ',' << deadlock << ',' << P.defect << ',' << mon.ruptures_defector << ',' << G.defector_skips << ',' << P.reliable << ',' << mon.origin_ok << ',' << (P.calib.empty() ? 0 : 1) << ',' << P.fault_rate_h << ',' << P.fault_dur_s << ',' << G.faults
+              << ',' << mon.ruptures_faulty << ',' << P.intrus << ',' << G.intrusions << ',' << mon.ruptures_intruded << ',' << mon.ruptures_chain_faulty << ',' << P.dpan_s << '\n';
     return 0;
 }

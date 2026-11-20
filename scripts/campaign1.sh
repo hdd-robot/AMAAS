@@ -41,3 +41,15 @@ scripts/sweep.sh "$OUT"/x6_registre.csv 100 "${EXTRA[@]}" --modules 5 --robots 1
 # X3 — échéances serrées : δ de 15 à 120 s (accès de 5 à 15 s, fermeture 2 s, Δ_pan 5 s)
 a=(); for d in 15 20 30 45 60 120; do for r in strict need avis; do a+=(-- --regime $r --delta $d); done; done
 scripts/sweep.sh "$OUT"/x3_echeances.csv 100 "${EXTRA[@]}" --modules 5 --robots 10 --think 30 "${a[@]}"
+
+# X4b — pannes (H2) : 6 pannes par heure et par robot, de 2 à 40 s (Δ_pan = 5 s)
+a=(); for d in 0 2 5 10 20 40; do for r in strict need avis; do a+=(-- --regime $r --fault-rate 6 --fault-dur $d); done; done
+scripts/sweep.sh "$OUT"/x4b_pannes.csv 100 "${EXTRA[@]}" --modules 5 --robots 10 --think 30 "${a[@]}"
+
+# X4c — intrus (H6) : à la remise au successeur, le tiroir est occupé 30 s avec la probabilité p
+a=(); for p in 0 0.05 0.1 0.2 0.4; do for r in strict need avis; do a+=(-- --regime $r --intrus $p --intrus-dur 30); done; done
+scripts/sweep.sh "$OUT"/x4c_intrus.csv 100 "${EXTRA[@]}" --modules 5 --robots 10 --think 30 "${a[@]}"
+
+# X4d — sensibilité à Δ_pan sous pannes de 20 s
+a=(); for dp in 5 10 20 30; do for r in strict need; do a+=(-- --regime $r --fault-rate 6 --fault-dur 20 --dpan $dp); done; done
+scripts/sweep.sh "$OUT"/x4d_dpan.csv 100 "${EXTRA[@]}" --modules 5 --robots 10 --think 30 "${a[@]}"
