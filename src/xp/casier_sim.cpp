@@ -15,8 +15,18 @@
 //   Registre agent gAgent : entrées publiques, relais des need et des avis ;
 //   Robot    agent gAgent : tâche, planification S-Planner, transfert par
 //            FIPA Propose.
+//
+// Deux modes, un seul code d'agent :
+//   simulation (défaut) : SimExecutor, temps virtuel, déterministe ;
+//   réel (--real <dossier>) : un processus par agent (fork), ZeroMQ, temps
+//     réel. L'environnement physique est en mémoire partagée (les robots le
+//     perçoivent, ils ne le négocient pas) ; toute communication passe par
+//     gAgent. Le moniteur est hors ligne : chaque processus journalise ses
+//     événements normatifs, horodatés sur l'horloge monotone commune, et
+//     scripts/real_monitor.py reconstruit l'état normatif de référence.
 
 #include <gagent/core/Agent.hpp>
+#include <gagent/core/AgentCore.hpp>
 #include <gagent/core/Behaviour.hpp>
 #include <gagent/core/Executor.hpp>
 #include <gagent/planning/PddlPlanner.hpp>
@@ -25,6 +35,11 @@
 #include <gagent/utils/Logger.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -74,6 +89,8 @@ struct Params {
     double intrus_dur_s = 30;          // durée d'occupation par l'intrus
     bool reliable = false;             // mises à jour du registre acquittées et réémises (X6)
     double retx_ms = 200;              // délai de réémission
+    double scale = 1;                  // facteur appliqué aux durées physiques (mode réel)
+    double poll_ms = 20;               // période de perception de l'environnement (mode réel)
 };
 
 static const char* name(Regime r) {
@@ -87,15 +104,42 @@ static const char* name(Guard g) {
 
 // ── Contexte global de la simulation ────────────────────────────────────────
 
+/** Nom de taille fixe : l'environnement vit en mémoire partagée entre processus. */
+struct FixedName {
+    char s[24] = {0};
+    FixedName() = default;
+    FixedName(const std::string& v) { assign(v); }
+    void assign(const std::string& v) { std::strncpy(s, v.c_str(), sizeof(s) - 1); s[sizeof(s) - 1] = 0; }
+    FixedName& operator=(const std::string& v) { assign(v); return *this; }
+    bool empty() const { return s[0] == 0; }
+    void clear() { s[0] = 0; }
+    operator std::string() const { return std::string(s); }
+    bool operator==(const std::string& v) const { return v == s; }
+    bool operator!=(const std::string& v) const { return v != s; }
+};
+inline std::ostream& operator<<(std::ostream& o, const FixedName& n) { return o << n.s; }
+
 struct Drawer {
     bool open = false;
-    std::string user;     // robot qui l'utilise, l'a réservé ou à qui il est remis
+    FixedName user;       // robot qui l'utilise, l'a réservé ou à qui il est remis
     long oblig = -1;      // obligation pendante sur ce tiroir (au plus une)
+};
+
+/** Région partagée : tiroirs, vues des robots, compteur d'obligations, origine du temps. */
+static constexpr int MAX_T = 512, MAX_R = 256;
+struct Shared {
+    pthread_mutex_t mtx;
+    std::atomic<long> next_oblig{0};
+    std::int64_t t0 = 0;                     // origine du temps réel (µs de l'horloge monotone)
+    Drawer drawers[MAX_T];
+    struct View { bool waiting = false; int cur_k = -1; } views[MAX_R];
 };
 
 /** Ce qu'un robot voit physiquement d'un autre (attend-il ce tiroir ?) ; défaillance pour le moniteur. */
 struct RobotView {
-    bool waiting = false; int cur_k = -1; bool defector = false;
+    explicit RobotView(Shared::View& v) : waiting(v.waiting), cur_k(v.cur_k) {}
+    bool& waiting; int& cur_k;               // visibles des autres robots (remise du tiroir)
+    bool defector = false;
     std::vector<std::pair<std::int64_t, std::int64_t>> down;   // pannes [début, fin)
     bool downDuring(std::int64_t a, std::int64_t b) const {
         for (auto& w : down) if (w.first < b && w.second > a) return true;
@@ -108,8 +152,13 @@ class Registre;
 struct Ctx {
     Params P;
     SimExecutor* sim = nullptr;
-    std::vector<Drawer> env;
-    std::vector<Behaviour*> waiters;   // réveillés à chaque changement physique
+    bool real = false;                 // mode réel (un processus par agent)
+    std::string logdir;                // mode réel : journaux des événements
+    std::ofstream* log = nullptr;      // mode réel : journal de ce processus
+    Shared* shm = nullptr;
+    Drawer* env = nullptr;             // = shm->drawers
+    int nT = 0;
+    std::vector<Behaviour*> waiters;   // réveillés à chaque changement physique (simulation)
     Monitor* mon = nullptr;
     Registre* reg = nullptr;
     std::shared_ptr<PddlPlanner> planner;
@@ -121,10 +170,30 @@ struct Ctx {
     long opens = 0, closes = 0, tasks_arrived = 0, tasks_done = 0;
     long a1_fail = 0, illegit = 0, truncations = 0, defector_skips = 0;
     double degraded_s = 0, wait_s = 0;
-    void notify() { for (auto* b : waiters) b->restart(); }
+    void notify() { if (!real) for (auto* b : waiters) b->restart(); }
 } G;
 
-static us nowUs() { return time::toMicros(G.sim->now()); }
+/** Verrou de l'environnement partagé (sans effet notable en simulation). */
+struct EnvLock {
+    EnvLock()  { pthread_mutex_lock(&G.shm->mtx); }
+    ~EnvLock() { pthread_mutex_unlock(&G.shm->mtx); }
+};
+
+/** Journal d'un événement (mode réel) : « t type champs… ». */
+template <class... A> static void logEv(A&&... a);
+
+static us nowUs() {
+    return G.real ? time::toMicros(time::RealClock::instance().now()) - G.shm->t0
+                  : time::toMicros(G.sim->now());
+}
+/** Instant x (temps de l'expérience) dans le temps de l'exécuteur. */
+static time::TimePoint at(us x) { return time::fromMicros(x + (G.real ? G.shm->t0 : 0)); }
+template <class... A> static void logEv(A&&... a) {
+    if (!G.log) return;
+    *G.log << nowUs();
+    ((*G.log << ' ' << a), ...);
+    *G.log << '\n';
+}
 static std::string tname(int k) { return "t" + std::to_string(k); }
 static int tindex(const std::string& s) { return std::stoi(s.substr(1)); }
 static std::vector<int> neighbours(int k) {
@@ -184,9 +253,11 @@ struct PlanCache {
     std::map<std::string, std::vector<std::size_t>> removable;
     std::map<std::string, bool> valid;
 } PC;
+static std::mutex PCm;   // cache et planificateur partagés avec le pool runAsync (mode réel)
 
 static std::optional<std::vector<std::string>> planLocal(const std::vector<std::string>& state,
                                                          const std::vector<std::string>& goal) {
+    std::lock_guard<std::mutex> lk(PCm);
     const std::string key = joinKey({&state, &goal});
     auto it = PC.solve.find(key);
     if (it != PC.solve.end()) return it->second;
@@ -202,6 +273,7 @@ static std::optional<std::vector<std::string>> planLocal(const std::vector<std::
 static std::vector<std::size_t> removableLocal(const std::vector<std::string>& plan,
                                                const std::vector<std::string>& state,
                                                const std::vector<std::string>& goal) {
+    std::lock_guard<std::mutex> lk(PCm);
     const std::string key = joinKey({&plan, &state, &goal});
     auto it = PC.removable.find(key);
     if (it != PC.removable.end()) return it->second;
@@ -213,6 +285,7 @@ static std::vector<std::size_t> removableLocal(const std::vector<std::string>& p
 
 static bool validLocal(const std::vector<std::string>& plan, const std::vector<std::string>& state,
                        const std::vector<std::string>& goal) {
+    std::lock_guard<std::mutex> lk(PCm);
     const std::string key = joinKey({&plan, &state, &goal});
     auto it = PC.valid.find(key);
     if (it != PC.valid.end()) return it->second;
@@ -237,7 +310,8 @@ struct Monitor {
     void eTick() { const us t = nowUs(); e_integral += double(nonorigin) * double(t - e_last) / SEC; e_last = t; }
 
     long create(const std::string& who, int k);
-    void transfer(long id, const std::string& to) {
+    void transfer(long id, const std::string& to, us when) {
+        if (G.real) { *G.log << when << " accept " << id << ' ' << to << '\n'; return; }
         Ob& o = obs[id];
         if (!o.pending) return;          // déjà acquittée : sans effet
         eTick();
@@ -247,6 +321,7 @@ struct Monitor {
         nonorigin += int(after) - int(before);
     }
     void undo(long id, const std::string& by) {
+        if (G.real) { logEv("undo", id, by); return; }
         Ob& o = obs[id];
         if (!o.pending) return;
         eTick();
@@ -257,6 +332,7 @@ struct Monitor {
     }
     void check(long id);
     bool isDebtor(long id, const std::string& who) const {
+        if (G.real) return false;          // hors ligne en mode réel (journal « trunc »)
         return id >= 0 && obs[id].pending && obs[id].deb == who;
     }
 };
@@ -311,7 +387,13 @@ private:
     Registre* r_;
 };
 
-void Registre::setup() { addBehaviour(new RegistreBhv(this)); }
+class Horizon;
+static void openLog(const std::string& name);
+static void addHorizon(Agent* a);
+void Registre::setup() {
+    if (G.real) { openLog("registre"); addHorizon(this); }
+    addBehaviour(new RegistreBhv(this));
+}
 
 void Registre::receiveMsg(const std::string& c, const std::string& from) {
     if (c.rfind("rel ", 0) == 0) {                 // mise à jour fiable : acquitter, dédoublonner
@@ -338,12 +420,12 @@ void Registre::handle(const std::string& c) {
         long id; int k; us d, t; std::string deb; in >> id >> k >> d >> deb >> t;
         Entry& e = entries[id];                    // peut exister : acceptation arrivée avant
         e.k = k; e.d = d;
-        if (t >= e.version) { e.deb = deb; e.version = t; }
+        if (t >= e.version) { e.deb = deb; e.version = t; logEv("reg", id, e.deb); }
         if (e.pending) fwdNeeds(id, e);
     } else if (op == "accept") {
         long id; std::string deb; us ta; in >> id >> deb >> ta;
         Entry& e = entries[id];
-        if (ta >= e.version) { e.deb = deb; e.version = ta; }
+        if (ta >= e.version) { e.deb = deb; e.version = ta; logEv("reg", id, e.deb); }
         if (e.pending && e.k >= 0) fwdNeeds(id, e);
     } else if (op == "done") {
         long id; in >> id;
@@ -373,6 +455,11 @@ void Registre::handle(const std::string& c) {
 }
 
 long Monitor::create(const std::string& who, int k) {
+    if (G.real) {
+        const long id = G.shm->next_oblig.fetch_add(1);
+        logEv("create", id, k, who, nowUs() + us(G.P.delta_s * SEC));
+        return id;
+    }
     eTick();
     const us t = nowUs();
     Ob o{k, who, who, t, t + us(G.P.delta_s * SEC)};
@@ -451,7 +538,8 @@ struct TaskSpec { us arrival; int k; us w; };
 
 class Robot : public Agent, public RobotView {
 public:
-    explicit Robot(const std::string& n) : rng_(random::Rng::derive(G.P.seed, "robot-" + n)) {
+    Robot(const std::string& n, int idx)
+        : RobotView(G.shm->views[idx]), rng_(random::Rng::derive(G.P.seed, "robot-" + n)) {
         setAgentName(n); name_ = n;
         // tâches pré-tirées : identiques d'un régime à l'autre
         const int nT = G.P.modules * G.P.tiroirs;
@@ -583,7 +671,8 @@ ProposeResponder::Decision Offers::evaluateProposal(const ACLMessage& p) {
         void action() override {
             if (!res_) {
                 const int k = k_; const us w = r_->cur_w;
-                const std::vector<std::string> state = moduleState(k, k);   // k sera ouvert
+                std::vector<std::string> state;
+                { EnvLock lk; state = moduleState(k, k); }                  // k sera ouvert
                 AsyncOptions o;
                 if (G.plan_law) o.sim_duration = *G.plan_law; else
                 o.sim_duration = laws::uniform(std::chrono::microseconds(us(G.P.plan_lo_ms * MS)),
@@ -623,7 +712,7 @@ void Robot::decide(const std::string& conv, long id, int k, us d, us ta, us wcet
     if (!ok) { offers->respond(conv, false); return; }
     if (!offers->respond(conv, true)) return;           // offre annulée entre-temps
     // Effet normatif à l'émission de l'acceptation (atomique chez l'entrant).
-    G.mon->transfer(id, name_);
+    G.mon->transfer(id, name_, t);
     Held h; h.k = k; h.d = d; h.ta = std::max(t, ta) + cur_w;
     held[id] = h;
     sendReg("accept " + std::to_string(id) + " " + name_ + " " + std::to_string(t));
@@ -636,12 +725,13 @@ public:
     explicit TaskBhv(Robot* r) : Behaviour(r), r_(r) {}
 
     void action() override {
+        EnvLock lk;
         const us t = nowUs();
         switch (phase_) {
         case Phase::Idle: {
             if (r_->tasks.empty()) { finished_ = true; return; }
             const TaskSpec& ts = r_->tasks.front();
-            if (t < ts.arrival) { blockUntil(time::fromMicros(ts.arrival)); return; }
+            if (t < ts.arrival) { blockUntil(at(ts.arrival)); return; }
             cur_ = ts; r_->tasks.pop_front();
             r_->waiting = true; r_->cur_k = cur_.k; r_->cur_w = cur_.w;
             need_sent_ = false; wait_start_ = t; last_ = t; blocked_deg_ = false;
@@ -652,7 +742,7 @@ public:
             [[fallthrough]];
         }
         case Phase::Wait: {
-            G.degraded_s += blocked_deg_ ? double(t - last_) / SEC : 0.0;
+            G.degraded_s += blocked_deg_ ? double(t - last_) / SEC : 0.0;   // simulation seulement
             last_ = t;
             // D1 par observation : la perturbation a été annulée.
             for (auto it = r_->held.begin(); it != r_->held.end();)
@@ -761,13 +851,14 @@ private:
         const std::string& me = r_->name_;
         if (s.rfind("(ouvrir", 0) == 0) {
             D.open = true; ++G.opens;
+            const us tc = nowUs();
             const long id = G.mon->create(me, k);
             D.oblig = id;
-            Held h; h.k = k; h.d = G.mon->obs[id].d; h.ta = ta_;
+            Held h; h.k = k; h.d = tc + us(G.P.delta_s * SEC); h.ta = ta_;
             r_->held[id] = h;
             my_oblig_ = id;
             r_->sendReg("create " + std::to_string(id) + " " + std::to_string(k) + " " +
-                        std::to_string(h.d) + " " + me + " " + std::to_string(G.mon->obs[id].t));
+                        std::to_string(h.d) + " " + me + " " + std::to_string(tc));
         } else if (s.rfind("(fermer", 0) == 0) {
             D.open = false; ++G.closes;
             const long id = D.oblig;
@@ -797,6 +888,7 @@ private:
         bool skip = false;
         std::string handover;
         if (r_->defector) {                  // non coopératif : n'acquitte jamais
+            if (G.real) logEv("skip", id, r_->name_);
             if (h.offer) h.offer->cancel();
             r_->held.erase(it);
             ++G.defector_skips;
@@ -823,6 +915,7 @@ private:
         trunc.insert(trunc.end(), local_.begin() + ro_ + 1, local_.end());
         if (!validLocal(trunc, state0_, own_)) ++G.a1_fail;
         if (G.mon->isDebtor(id, r_->name_)) ++G.illegit;   // troncature sans décharge
+        if (G.real) logEv("trunc", id, r_->name_);
         ++G.truncations;
         if (h.offer) h.offer->cancel();
         r_->held.erase(it);
@@ -843,7 +936,7 @@ private:
                 if (it != G.robots.end() && it->second->waiting && it->second->cur_k == k) to = handover_;
             }
             D.user = to;
-            if (!to.empty() && G.P.intrus > 0 && G.intrus_rng->bernoulli(G.P.intrus)) {
+            if (!G.real && !to.empty() && G.P.intrus > 0 && G.intrus_rng->bernoulli(G.P.intrus)) {
                 // H6 violée : un intrus occupe le tiroir avant que le successeur,
                 // qui a accepté l'obligation, ne puisse exécuter son plan.
                 D.user = "intrus";
@@ -887,10 +980,11 @@ private:
         return best;
     }
     void blockUntilAvis() {
-        const us a = nextAvis();
-        if (a == INT64_MAX) block(); else blockUntil(time::fromMicros(a));
+        us a = nextAvis();
+        if (G.real) a = std::min(a, nowUs() + us(G.P.poll_ms * MS));   // perception périodique
+        if (a == INT64_MAX) block(); else blockUntil(at(a));
     }
-    void blockUntilStep() { blockUntil(time::fromMicros(std::min(step_end_, nextAvis()))); }
+    void blockUntilStep() { blockUntil(at(std::min(step_end_, nextAvis()))); }
 
     Robot* r_;
     Phase phase_ = Phase::Idle;
@@ -950,7 +1044,7 @@ public:
             }
             next = std::min(next, p.second);
         }
-        if (next == INT64_MAX) block(); else blockUntil(time::fromMicros(next));
+        if (next == INT64_MAX) block(); else blockUntil(at(next));
     }
     bool done() override { return false; }
 private:
@@ -965,7 +1059,36 @@ void Robot::sendReg(const std::string& content) {
     retx->restart();
 }
 
+/** Mode réel : à l'horizon, écrit les compteurs du processus et termine. */
+class Horizon : public Behaviour {
+public:
+    Horizon(Agent* a, std::function<void()> fin) : Behaviour(a), fin_(std::move(fin)) {}
+    void action() override {
+        const us h = us((G.P.arrivals_s + 10 * G.P.delta_s) * SEC);
+        if (nowUs() < h) { blockUntil(at(h)); return; }
+        fin_();
+        G.log->flush();
+        std::_Exit(0);
+    }
+    bool done() override { return false; }   // Behaviour::done() vaut vrai par défaut
+private:
+    std::function<void()> fin_;
+};
+
+static void openLog(const std::string& name) {
+    static std::ofstream f;
+    f.open(G.logdir + "/" + name + ".log");
+    G.log = &f;
+}
+
 void Robot::setup() {
+    if (G.real) {
+        openLog(name_);
+        addBehaviour(new Horizon(this, [this] {
+            logEv("stats", G.opens, G.closes, G.tasks_done, G.truncations, G.a1_fail, G.defector_skips,
+                  G.wait_s, long(tasks.size()) + (waiting ? 1 : 0), long(defector));
+        }));
+    }
     retx = new Retx(this);
     addBehaviour(retx);
     offers = new Offers(this, this, name_);
@@ -974,6 +1097,8 @@ void Robot::setup() {
     task_bhv = new TaskBhv(this);
     addBehaviour(task_bhv);
 }
+
+static void addHorizon(Agent* a) { a->addBehaviour(new Horizon(a, [] {})); }
 
 // ── Domaine PDDL ────────────────────────────────────────────────────────────
 
@@ -1049,6 +1174,8 @@ int main(int argc, char** argv) {
         else if (a == "--intrus")     P.intrus = std::stod(v);
         else if (a == "--intrus-dur") P.intrus_dur_s = std::stod(v);
         else if (a == "--reliable") P.reliable = std::stoi(v) != 0;
+        else if (a == "--scale")    P.scale = std::stod(v);
+        else if (a == "--real")     { G.real = true; G.logdir = v; }
         else if (a == "--trace")    trace = v;
         else { std::cerr << "option inconnue " << a << "\n"; return 1; }
     }
@@ -1056,8 +1183,21 @@ int main(int argc, char** argv) {
     std::ofstream out;
     if (!trace.empty()) { out.open(trace); Logger::getInstance().setJsonSink(&out); }
 
+    // Durées physiques mises à l'échelle (mode réel : le temps passe vraiment).
+    for (double* x : {&P.think_s, &P.arrivals_s, &P.w_lo, &P.w_hi, &P.c_open, &P.c_close, &P.delta_s,
+                      &P.dpan_s, &P.fault_dur_s, &P.intrus_dur_s}) *x *= P.scale;
+    if (P.scale != 1) P.fault_rate_h /= P.scale;
     const int nT = P.modules * P.tiroirs;
-    G.env.assign(nT, Drawer{});
+    if (nT > MAX_T || P.robots > MAX_R) { std::cerr << "trop de tiroirs ou de robots\n"; return 1; }
+    if (G.real && P.intrus > 0) { std::cerr << "intrusions : simulation seulement\n"; return 1; }
+    void* mem = mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) { std::perror("mmap"); return 1; }
+    G.shm = new (mem) Shared();
+    pthread_mutexattr_t ma;
+    pthread_mutexattr_init(&ma);
+    pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+    pthread_mutex_init(&G.shm->mtx, &ma);
+    G.env = G.shm->drawers; G.nT = nT;
     G.planner = PddlPlanner::fromStrings(domainPddl(), problemPddl(P.tiroirs));
     Monitor mon; G.mon = &mon;
 
@@ -1079,12 +1219,31 @@ int main(int argc, char** argv) {
                                          std::chrono::microseconds(us(P.delay_hi_ms * MS)));
     o.default_link.loss = P.loss;
     o.horizon = time::fromMicros(us((P.arrivals_s + 10 * P.delta_s) * SEC));
-    SimExecutor sim(o);
-    G.sim = &sim;
+    // En mode réel, aucun exécuteur simulé ne doit exister avant le fork : il
+    // installerait une horloge virtuelle dont les processus fils hériteraient.
+    std::unique_ptr<SimExecutor> simp;
+    if (!G.real) { simp = std::make_unique<SimExecutor>(o); G.sim = simp.get(); }
 
     Registre reg; G.reg = &reg;
     std::vector<std::unique_ptr<Robot>> robots;
-    for (int i = 0; i < P.robots; ++i) robots.push_back(std::make_unique<Robot>("r" + std::to_string(i)));
+    for (int i = 0; i < P.robots; ++i) robots.push_back(std::make_unique<Robot>("r" + std::to_string(i), i));
+    if (G.real) {
+        const int nd = int(std::lround(P.defect * P.robots));
+        for (int i = 0; i < nd && i < P.robots; ++i) robots[i]->defector = true;
+        for (auto& r : robots) G.robots[r->name_] = r.get();
+        std::ofstream(G.logdir + "/params.txt") << "seed " << P.seed << "\nregime " << name(P.regime)
+            << "\nguard " << name(P.guard) << "\nmodules " << P.modules << "\ntiroirs " << P.tiroirs
+            << "\nrobots " << P.robots << "\ndelta_us " << us(P.delta_s * SEC) << "\nscale " << P.scale
+            << "\ndefect " << P.defect << "\nreliable " << P.reliable << "\n";
+        // L'expérience commence dans 3 s : le temps que tous les processus démarrent.
+        G.shm->t0 = time::toMicros(time::RealClock::instance().now()) + 3 * SEC;
+        AgentCore::initAgentSystem();
+        reg.init();
+        for (auto& r : robots) r->init();
+        AgentCore::syncAgentSystem();
+        return 0;
+    }
+    SimExecutor& sim = *simp;
     sim.add(reg);
     // Les ⌊defect·N⌉ premiers robots sont non coopératifs.
     const int nd = int(std::lround(P.defect * P.robots));
@@ -1094,7 +1253,7 @@ int main(int argc, char** argv) {
     for (auto& r : robots) sim.add(*r);
     sim.run();
     if (std::getenv("XP_DEBUG")) {
-        for (int k = 0; k < nT; ++k)
+        for (int k = 0; k < G.nT; ++k)
             if (!G.env[k].user.empty() || G.env[k].open)
                 std::cerr << tname(k) << " open=" << G.env[k].open << " user=" << G.env[k].user << " oblig=" << G.env[k].oblig << "\n";
         for (auto& r : robots)
