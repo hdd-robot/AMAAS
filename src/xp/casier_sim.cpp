@@ -1,0 +1,873 @@
+// casier_sim — simulation du domaine du casier (section 8 de l'article).
+//
+// M modules de T tiroirs ; ouvrir un tiroir exige que ses voisins (dans le
+// même module) soient fermés. N robots reçoivent des tâches « accéder au
+// tiroir k pendant w » selon un processus de Poisson, identique d'un régime
+// à l'autre pour une même graine (mesures appariées).
+//
+// Régimes : strict | need | avis | spec | global ; garde (X7) : full |
+// optimistic | lazy. Une ligne CSV par exécution sur la sortie standard.
+//
+// Rôles :
+//   Env      état physique (tiroirs, utilisateur courant) ;
+//   Monitor  état normatif de référence (obligations, débiteurs, ruptures),
+//            hors du système : aucun agent ne le lit ;
+//   Registre agent gAgent : entrées publiques, relais des need et des avis ;
+//   Robot    agent gAgent : tâche, planification S-Planner, transfert par
+//            FIPA Propose.
+
+#include <gagent/core/Agent.hpp>
+#include <gagent/core/Behaviour.hpp>
+#include <gagent/core/Executor.hpp>
+#include <gagent/planning/PddlPlanner.hpp>
+#include <gagent/protocols/Propose.hpp>
+#include <gagent/random/Random.hpp>
+#include <gagent/utils/Logger.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace gagent;
+using namespace gagent::protocols;
+using gagent::planning::PddlPlanner;
+using gagent::planning::Query;
+using us = std::int64_t;
+static constexpr us SEC = 1'000'000;
+static constexpr us MS  = 1'000;
+
+// ── Paramètres ──────────────────────────────────────────────────────────────
+
+enum class Regime { Strict, Need, Avis, Spec, Global };
+enum class Guard  { Full, Optimistic, Lazy };
+
+struct Params {
+    std::uint64_t seed = 1;
+    Regime regime = Regime::Need;
+    Guard  guard  = Guard::Full;
+    int modules = 1, tiroirs = 3, robots = 4;
+    double think_s = 60;               // intervalle moyen entre tâches d'un robot
+    double arrivals_s = 3600;          // durée de génération des tâches
+    double w_lo = 5, w_hi = 15;        // durée d'accès
+    double c_open = 2, c_close = 2;    // durées d'ouverture, de fermeture
+    double delta_s = 60;               // échéance δ(φ)
+    double dpan_s = 5;                 // Δ_pan
+    double loss = 0;                   // taux de perte des messages
+    double delay_lo_ms = 5, delay_hi_ms = 50;
+    double plan_lo_ms = 10, plan_hi_ms = 100;   // durée de décision (Δ_plan)
+    double lambda_ms = 500;            // anticipation de l'avis
+};
+
+static const char* name(Regime r) {
+    switch (r) { case Regime::Strict: return "strict"; case Regime::Need: return "need";
+    case Regime::Avis: return "avis"; case Regime::Spec: return "spec"; default: return "global"; }
+}
+static const char* name(Guard g) {
+    switch (g) { case Guard::Full: return "full"; case Guard::Optimistic: return "optimistic";
+    default: return "lazy"; }
+}
+
+// ── Contexte global de la simulation ────────────────────────────────────────
+
+struct Drawer {
+    bool open = false;
+    std::string user;     // robot qui l'utilise, l'a réservé ou à qui il est remis
+    long oblig = -1;      // obligation pendante sur ce tiroir (au plus une)
+};
+
+struct Monitor;
+class Registre;
+struct Ctx {
+    Params P;
+    SimExecutor* sim = nullptr;
+    std::vector<Drawer> env;
+    std::vector<Behaviour*> waiters;   // réveillés à chaque changement physique
+    Monitor* mon = nullptr;
+    Registre* reg = nullptr;
+    std::shared_ptr<PddlPlanner> planner;
+    // compteurs physiques
+    long opens = 0, closes = 0, tasks_arrived = 0, tasks_done = 0;
+    long a1_fail = 0, illegit = 0, truncations = 0;
+    double degraded_s = 0, wait_s = 0;
+    void notify() { for (auto* b : waiters) b->restart(); }
+} G;
+
+static us nowUs() { return time::toMicros(G.sim->now()); }
+static std::string tname(int k) { return "t" + std::to_string(k); }
+static int tindex(const std::string& s) { return std::stoi(s.substr(1)); }
+static std::vector<int> neighbours(int k) {
+    std::vector<int> v;
+    const int m = k / G.P.tiroirs, j = k % G.P.tiroirs;
+    if (j > 0) v.push_back(k - 1);
+    if (j + 1 < G.P.tiroirs) v.push_back(k + 1);
+    (void)m;
+    return v;
+}
+
+// ── Moniteur : état normatif de référence ───────────────────────────────────
+
+struct Monitor {
+    struct Ob { int k; std::string origin, deb; us t, d; bool pending = true; };
+    std::vector<Ob> obs;
+    long transfers = 0, redundant = 0, ruptures = 0, imputed_ok = 0;
+    double margin_s = 0; long acquitted = 0;
+    // E : intégrale du nombre d'obligations portées par un autre que leur auteur
+    double e_integral = 0; long nonorigin = 0; us e_last = 0;
+
+    void eTick() { const us t = nowUs(); e_integral += double(nonorigin) * double(t - e_last) / SEC; e_last = t; }
+
+    long create(const std::string& who, int k);
+    void transfer(long id, const std::string& to) {
+        Ob& o = obs[id];
+        if (!o.pending) return;          // déjà acquittée : sans effet
+        eTick();
+        const bool before = o.deb != o.origin;
+        o.deb = to; ++transfers;
+        const bool after = o.deb != o.origin;
+        nonorigin += int(after) - int(before);
+    }
+    void undo(long id, const std::string& by) {
+        Ob& o = obs[id];
+        if (!o.pending) return;
+        eTick();
+        if (by != o.deb) ++redundant;    // acquittement par un autre que le débiteur
+        if (o.deb != o.origin) --nonorigin;
+        o.pending = false; ++acquitted;
+        margin_s += double(o.d - nowUs()) / SEC;
+    }
+    void check(long id);
+    bool isDebtor(long id, const std::string& who) const {
+        return id >= 0 && obs[id].pending && obs[id].deb == who;
+    }
+};
+
+// ── Messages « xp » ──────────────────────────────────────────────────────────
+
+static const char* XP = "xp";
+static void sendXp(Agent* a, const std::string& from, const std::string& to,
+                   const std::string& content) {
+    ACLMessage m(ACLMessage::Performative::INFORM);
+    m.setSender(AgentIdentifier{from});
+    m.addReceiver(AgentIdentifier{to});
+    m.setProtocol(XP);
+    m.setContent(content);
+    a->transport().send(to, m);
+}
+
+// ── Registre public ─────────────────────────────────────────────────────────
+
+class Registre : public Agent {
+public:
+    struct Entry { int k; std::string deb; us d; bool pending = true; };
+    std::map<long, Entry> entries;
+    std::map<int, std::vector<std::string>> needs;   // tiroir → demandeurs
+    std::map<int, std::set<std::string>> subs;       // tiroir → abonnés
+
+    Registre() { setAgentName("registre"); }
+    void setup() override;
+    std::string debtorOf(long id) const {
+        auto it = entries.find(id);
+        return it == entries.end() ? "" : it->second.deb;
+    }
+    void handle(const std::string& c);
+};
+
+class RegistreBhv : public Behaviour {
+public:
+    explicit RegistreBhv(Registre* r) : Behaviour(r), r_(r) {
+        listen("registre");
+        claim(messaging::MessageTemplate::forProtocol(XP));
+    }
+    void action() override {
+        while (auto m = receive()) r_->handle(m->getContent());
+        block();
+    }
+    bool done() override { return false; }
+private:
+    Registre* r_;
+};
+
+void Registre::setup() { addBehaviour(new RegistreBhv(this)); }
+
+void Registre::handle(const std::string& c) {
+    std::istringstream in(c);
+    std::string op; in >> op;
+    auto fwdNeeds = [&](long id, const Entry& e) {
+        for (auto& req : needs[e.k])
+            if (req != e.deb)
+                sendXp(this, "registre", e.deb, "need " + std::to_string(id) + " " + std::to_string(e.k) + " " + req);
+    };
+    if (op == "create") {
+        long id; int k; us d; std::string deb; in >> id >> k >> d >> deb;
+        entries[id] = Entry{k, deb, d, true};
+        fwdNeeds(id, entries[id]);
+    } else if (op == "accept") {
+        long id; std::string deb; in >> id >> deb;
+        auto it = entries.find(id);
+        if (it == entries.end() || !it->second.pending) return;
+        it->second.deb = deb;
+        fwdNeeds(id, it->second);
+    } else if (op == "done") {
+        long id; in >> id;
+        auto it = entries.find(id);
+        if (it != entries.end()) it->second.pending = false;
+    } else if (op == "need") {
+        int k; std::string req; in >> k >> req;
+        auto& v = needs[k];
+        if (std::find(v.begin(), v.end(), req) == v.end()) v.push_back(req);
+        for (auto& [id, e] : entries)
+            if (e.pending && e.k == k && e.deb != req)
+                sendXp(this, "registre", e.deb, "need " + std::to_string(id) + " " + std::to_string(k) + " " + req);
+    } else if (op == "unneed") {
+        int k; std::string req; in >> k >> req;
+        auto& v = needs[k];
+        v.erase(std::remove(v.begin(), v.end(), req), v.end());
+    } else if (op == "sub") {
+        int k; std::string a; in >> k >> a; subs[k].insert(a);
+    } else if (op == "unsub") {
+        int k; std::string a; in >> k >> a; subs[k].erase(a);
+    } else if (op == "avis") {
+        long id; int k; us ta, d; std::string deb; in >> id >> k >> ta >> d >> deb;
+        for (auto& a : subs[k])
+            if (a != deb)
+                sendXp(this, "registre", a, "avis " + std::to_string(id) + " " + std::to_string(k) + " " +
+                       std::to_string(ta) + " " + std::to_string(d) + " " + deb);
+    }
+}
+
+long Monitor::create(const std::string& who, int k) {
+    eTick();
+    const us t = nowUs();
+    Ob o{k, who, who, t, t + us(G.P.delta_s * SEC)};
+    obs.push_back(o);
+    const long id = long(obs.size()) - 1;
+    G.sim->schedule(time::fromMicros(o.d), [this, id] { check(id); });
+    return id;
+}
+
+void Monitor::check(long id) {
+    Ob& o = obs[id];
+    if (!o.pending) return;
+    ++ruptures;
+    if (G.reg->debtorOf(id) == o.deb) ++imputed_ok;   // le registre désigne le bon débiteur
+}
+
+// ── Robot ───────────────────────────────────────────────────────────────────
+
+class Robot;
+
+/** Offre de transfert d'une obligation (côté débiteur). */
+class Offer : public ProposeInitiator {
+public:
+    Offer(Robot* r, long id, const std::string& target, const std::string& content, int timeout_ms);
+    void handleAccept(const ACLMessage& m) override;
+    void onEnd() override;
+    long id;
+    std::string target;
+private:
+    Robot* r_;
+};
+
+/** Réception des offres (côté entrant) : décision différée, après planification. */
+class Offers : public ProposeResponder {
+public:
+    Offers(Agent* a, Robot* r, const std::string& nm) : ProposeResponder(a, nm), r_(r) {}
+    Decision evaluateProposal(const ACLMessage& p) override;
+private:
+    Robot* r_;
+};
+
+struct Held {
+    int k; us d; us ta = 0;            // ta : instant prévu de l'action d'acquittement
+    bool discharged = false;           // acceptation reçue (D2)
+    bool offered = false;              // une offre a été émise (garde optimiste)
+    bool avis_sent = false;
+    Offer* offer = nullptr;
+    std::string successor;             // entrant ayant accepté
+    std::deque<std::string> requesters;
+    std::string spec_target;           // régime spéculatif
+};
+
+struct TaskSpec { us arrival; int k; us w; };
+
+class Robot : public Agent {
+public:
+    explicit Robot(const std::string& n) : rng_(random::Rng::derive(G.P.seed, "robot-" + n)) {
+        setAgentName(n); name_ = n;
+        // tâches pré-tirées : identiques d'un régime à l'autre
+        const int nT = G.P.modules * G.P.tiroirs;
+        double t = 0;
+        for (;;) {
+            t += -G.P.think_s * std::log(rng_.uniform01OpenLow());
+            if (t >= G.P.arrivals_s) break;
+            const int k = int(rng_.below(nT));
+            const double w = G.P.w_lo + (G.P.w_hi - G.P.w_lo) * rng_.uniform01();
+            tasks.push_back({us(t * SEC), k, us(w * SEC)});
+        }
+    }
+    void setup() override;
+
+    std::string name_;
+    std::deque<TaskSpec> tasks;
+    std::map<long, Held> held;         // obligations que je crois porter
+    Offers* offers = nullptr;
+    Behaviour* task_bhv = nullptr;
+    // tâche courante
+    bool waiting = false; int cur_k = -1; us cur_w = 0;
+    bool deciding = false;             // une décision d'acceptation est en cours
+
+    void tryPropose(long id);
+    void onNeed(long id, const std::string& req);
+    void onAvis(long id, int k, const std::string& deb);
+    void decide(const std::string& conv, long id, int k, us d, us ta, us wcet);
+    std::string offerContent(long id) const {
+        const Held& h = held.at(id);
+        return std::to_string(id) + " " + std::to_string(h.k) + " " + std::to_string(h.d) + " " + std::to_string(h.ta);
+    }
+private:
+    random::Rng rng_;
+};
+
+Offer::Offer(Robot* r, long i, const std::string& t, const std::string& content, int timeout_ms)
+    : ProposeInitiator(r, r->name_, t, content, "obligation", timeout_ms), id(i), target(t), r_(r) {}
+
+void Offer::handleAccept(const ACLMessage&) {
+    auto it = r_->held.find(id);
+    if (it == r_->held.end()) return;     // déjà acquittée par moi : acceptation croisée
+    it->second.discharged = true;         // D2 : acceptation reçue, pas de réacceptation
+    it->second.successor = target;
+    r_->task_bhv->restart();
+}
+
+void Offer::onEnd() {
+    auto it = r_->held.find(id);
+    if (it == r_->held.end()) return;
+    if (it->second.offer == this) it->second.offer = nullptr;
+    if (!it->second.discharged) r_->tryPropose(id);   // essayer le demandeur suivant
+}
+
+void Robot::tryPropose(long id) {
+    auto it = held.find(id);
+    if (it == held.end()) return;
+    Held& h = it->second;
+    if (h.discharged || h.offer || h.requesters.empty()) return;
+    const us t = nowUs();
+    const us cclose = us(G.P.c_close * SEC), dpan = us(G.P.dpan_s * SEC);
+    if (t >= h.ta) return;                                  // trop tard pour (A3)
+    if (h.ta + cclose + dpan >= h.d) return;                // t ≥ LST
+    const std::string req = h.requesters.front(); h.requesters.pop_front();
+    const int timeout_ms = int(std::max<us>(1, (h.ta - t) / MS));
+    h.offer = new Offer(this, id, req, offerContent(id), timeout_ms);
+    h.offered = true;
+    addBehaviour(h.offer);
+}
+
+void Robot::onNeed(long id, const std::string& req) {
+    auto it = held.find(id);
+    if (it == held.end()) return;
+    Held& h = it->second;
+    if (G.P.regime == Regime::Spec) {
+        if (h.spec_target.empty()) h.spec_target = req;
+        return;
+    }
+    if (G.P.regime != Regime::Need && G.P.regime != Regime::Avis) return;
+    if (std::find(h.requesters.begin(), h.requesters.end(), req) == h.requesters.end())
+        h.requesters.push_back(req);
+    tryPropose(id);
+}
+
+void Robot::onAvis(long id, int k, const std::string& deb) {
+    if (!waiting || cur_k != k || deciding) return;
+    for (auto& [i, h] : held) if (h.k == k) return;
+    sendXp(this, name_, deb, "interest " + std::to_string(id) + " " + name_);
+}
+
+ProposeResponder::Decision Offers::evaluateProposal(const ACLMessage& p) {
+    std::istringstream in(p.getContent());
+    long id; int k; us d, ta; in >> id >> k >> d >> ta;
+    Robot* r = r_;
+    if (!r->waiting || r->cur_k != k || r->deciding) return Decision::Reject;
+    for (auto& [i, h] : r->held) if (h.k == k) return Decision::Reject;
+    r->deciding = true;
+    // Planification de l'acquittement (H3), en temps simulé Δ_plan.
+    struct Decider : public Behaviour {
+        Decider(Robot* r, std::string conv, long id, int k, us d, us ta)
+            : Behaviour(r), r_(r), conv_(std::move(conv)), id_(id), k_(k), d_(d), ta_(ta) {}
+        void action() override {
+            if (!res_) {
+                const int k = k_; const us w = r_->cur_w;
+                std::vector<std::string> state;
+                for (int j = 0; j < int(G.env.size()); ++j)
+                    state.push_back(((j == k || G.env[j].open) ? "(ouvert " : "(ferme ") + tname(j) + ")");
+                AsyncOptions o;
+                o.sim_duration = laws::uniform(std::chrono::microseconds(us(G.P.plan_lo_ms * MS)),
+                                               std::chrono::microseconds(us(G.P.plan_hi_ms * MS)));
+                o.label = "plan-acceptation";
+                res_ = runAsync([k, w, state]() -> us {
+                    std::vector<std::string> st = state;
+                    st.push_back("(ferme bord)");
+                    for (int j = 0; j < int(G.env.size()); ++j) {
+                        auto v = neighbours(j);
+                        const std::string g = (j % G.P.tiroirs > 0) ? tname(j - 1) : "bord";
+                        const std::string dd = (j % G.P.tiroirs + 1 < G.P.tiroirs) ? tname(j + 1) : "bord";
+                        st.push_back("(voisins " + g + " " + tname(j) + " " + dd + ")");
+                    }
+                    Query q; q.state = st;
+                    q.goal = std::vector<std::string>{"(accede " + tname(k) + ")", "(ferme " + tname(k) + ")"};
+                    PddlPlanner::SolveOptions so; so.heuristic = "hff";
+                    auto plan = G.planner->solve(q, so);
+                    if (!plan.solved()) return -1;
+                    us wcet = 0;
+                    for (auto& s : plan.steps) {
+                        if (s.rfind("(acceder", 0) == 0) wcet += w;
+                        else if (s.rfind("(fermer", 0) == 0) wcet += us(G.P.c_close * SEC);
+                        else wcet += us(G.P.c_open * SEC);
+                    }
+                    return wcet;
+                }, o);
+                block();
+                return;
+            }
+            if (!res_->ready()) { block(); return; }
+            done_ = true;
+            r_->decide(conv_, id_, k_, d_, ta_, res_->get());
+        }
+        bool done() override { return done_; }
+        Robot* r_; std::string conv_; long id_; int k_; us d_, ta_;
+        std::shared_ptr<AsyncResult<us>> res_; bool done_ = false;
+    };
+    r->addBehaviour(new Decider(r, p.getConversationId(), id, k, d, ta));
+    return Decision::Defer;
+}
+
+void Robot::decide(const std::string& conv, long id, int k, us d, us ta, us wcet) {
+    deciding = false;
+    const us t = nowUs(), dpan = us(G.P.dpan_s * SEC);
+    const bool ok = waiting && cur_k == k && wcet >= 0 && std::max(t, ta) + wcet + dpan <= d;
+    if (!ok) { offers->respond(conv, false); return; }
+    if (!offers->respond(conv, true)) return;           // offre annulée entre-temps
+    // Effet normatif à l'émission de l'acceptation (atomique chez l'entrant).
+    G.mon->transfer(id, name_);
+    Held h; h.k = k; h.d = d; h.ta = std::max(t, ta) + cur_w;
+    held[id] = h;
+    sendXp(this, name_, "registre", "accept " + std::to_string(id) + " " + name_);
+    task_bhv->restart();
+}
+
+/** Behaviour principal : tâches, attente, exécution, troncature. */
+class TaskBhv : public Behaviour {
+public:
+    explicit TaskBhv(Robot* r) : Behaviour(r), r_(r) {}
+
+    void action() override {
+        const us t = nowUs();
+        switch (phase_) {
+        case Phase::Idle: {
+            if (r_->tasks.empty()) { finished_ = true; return; }
+            const TaskSpec& ts = r_->tasks.front();
+            if (t < ts.arrival) { blockUntil(time::fromMicros(ts.arrival)); return; }
+            cur_ = ts; r_->tasks.pop_front();
+            ++G.tasks_arrived;
+            r_->waiting = true; r_->cur_k = cur_.k; r_->cur_w = cur_.w;
+            need_sent_ = false; wait_start_ = t; last_ = t; blocked_deg_ = false;
+            if (G.P.regime == Regime::Avis)
+                sendXp(r_, r_->name_, "registre", "sub " + std::to_string(cur_.k) + " " + r_->name_);
+            phase_ = Phase::Wait;
+            G.waiters.push_back(this);
+            [[fallthrough]];
+        }
+        case Phase::Wait: {
+            G.degraded_s += blocked_deg_ ? double(t - last_) / SEC : 0.0;
+            last_ = t;
+            // D1 par observation : la perturbation a été annulée.
+            for (auto it = r_->held.begin(); it != r_->held.end();)
+                if (it->second.k == cur_.k && G.env[cur_.k].oblig != it->first) it = r_->held.erase(it); else ++it;
+            sendAvisIfDue();
+            if (tryTake()) { startPlan(); return; }
+            // bloqué : par l'usage du tiroir, ou par un voisin ouvert (dégradation)
+            Drawer& K = G.env[cur_.k];
+            blocked_deg_ = false;
+            if (!K.open)
+                for (int n : neighbours(cur_.k))
+                    if (G.env[n].open && !G.mon->isDebtor(G.env[n].oblig, r_->name_)) blocked_deg_ = true;
+            if ((G.P.regime == Regime::Need || G.P.regime == Regime::Spec) && !need_sent_ &&
+                !K.user.empty() && K.user != r_->name_) {
+                sendXp(r_, r_->name_, "registre", "need " + std::to_string(cur_.k) + " " + r_->name_);
+                need_sent_ = true;
+            }
+            blockUntilAvis();
+            return;
+        }
+        case Phase::Act: {
+            if (t < step_end_) { sendAvisIfDue(); blockUntilStep(); return; }
+            if (step_ >= 0) applyEffect(steps_[step_]);
+            ++step_;
+            if (step_ >= int(steps_.size())) { endTask(); return; }
+            if (step_ == ro_ && truncate()) { endTask(); return; }
+            step_end_ = t + duration(steps_[step_]);
+            sendAvisIfDue();
+            blockUntilStep();
+            return;
+        }
+        }
+    }
+    bool done() override { return finished_; }
+
+private:
+    enum class Phase { Idle, Wait, Act };
+
+    us duration(const std::string& s) const {
+        if (s.rfind("(acceder", 0) == 0) return cur_.w;
+        if (s.rfind("(fermer", 0) == 0) return us(G.P.c_close * SEC);
+        return us(G.P.c_open * SEC);
+    }
+    static std::string arg1(const std::string& s) {
+        std::istringstream in(s.substr(1)); std::string op, a; in >> op >> a;
+        if (!a.empty() && a.back() == ')') a.pop_back();
+        return a;
+    }
+
+    bool tryTake() {
+        Drawer& K = G.env[cur_.k];
+        const std::string& me = r_->name_;
+        taken_.clear();
+        if (K.user == me) { taken_.push_back(cur_.k); return true; }   // remis par le débiteur
+        if (!K.user.empty()) return false;
+        if (K.open) { K.user = me; taken_.push_back(cur_.k); return true; }
+        for (int n : neighbours(cur_.k))
+            if (!G.env[n].user.empty()) return false;
+        K.user = me; taken_.push_back(cur_.k);
+        for (int n : neighbours(cur_.k))
+            if (G.env[n].open) { G.env[n].user = me; taken_.push_back(n); }
+        return true;
+    }
+
+    std::vector<std::string> stateLiterals() const {
+        std::vector<std::string> st{"(ferme bord)"};
+        for (int j = 0; j < int(G.env.size()); ++j) {
+            st.push_back((G.env[j].open ? "(ouvert " : "(ferme ") + tname(j) + ")");
+            const std::string g = (j % G.P.tiroirs > 0) ? tname(j - 1) : "bord";
+            const std::string d = (j % G.P.tiroirs + 1 < G.P.tiroirs) ? tname(j + 1) : "bord";
+            st.push_back("(voisins " + g + " " + tname(j) + " " + d + ")");
+        }
+        return st;
+    }
+
+    void startPlan() {
+        const us t = nowUs();
+        G.wait_s += double(t - wait_start_) / SEC;
+        G.waiters.erase(std::remove(G.waiters.begin(), G.waiters.end(), this), G.waiters.end());
+        r_->waiting = false;
+        if (G.P.regime == Regime::Need || G.P.regime == Regime::Spec)
+            if (need_sent_) sendXp(r_, r_->name_, "registre", "unneed " + std::to_string(cur_.k) + " " + r_->name_);
+        Drawer& K = G.env[cur_.k];
+        my_oblig_ = -1;
+        for (auto& [id, h] : r_->held) if (h.k == cur_.k && K.oblig == id) my_oblig_ = id;
+        const bool debtor = !K.open || my_oblig_ >= 0;
+        const std::string tk = tname(cur_.k);
+        Query q; q.state = stateLiterals();
+        std::vector<std::string> own{"(accede " + tk + ")"};
+        std::vector<std::string> goal = own;
+        if (debtor) goal.push_back("(ferme " + tk + ")");
+        q.goal = goal;
+        PddlPlanner::SolveOptions so; so.heuristic = "hff";
+        auto plan = G.planner->solve(q, so);
+        if (!plan.solved()) { std::cerr << "pas de plan pour " << tk << "\n"; std::exit(2); }
+        steps_ = plan.steps; step_ = -1; step_end_ = t; ro_ = -1;
+        state0_ = *q.state; own_ = own;
+        if (debtor) {
+            Query qo; qo.state = q.state; qo.goal = own;
+            auto an = G.planner->analyze(steps_, qo);            // test (R1)–(R3)
+            for (std::size_t i = 0; i < an.steps.size(); ++i)
+                if (an.steps[i].removable && an.steps[i].action == "(fermer " + tk + ")") ro_ = int(i);
+        }
+        // instant prévu de l'acquittement (t_α)
+        if (ro_ >= 0) {
+            us ta = t;
+            for (int i = 0; i < ro_; ++i) ta += duration(steps_[i]);
+            ta_ = ta;
+            if (my_oblig_ >= 0) r_->held[my_oblig_].ta = ta;
+        }
+        phase_ = Phase::Act;
+        restart();
+    }
+
+    void applyEffect(const std::string& s) {
+        const int k = tindex(arg1(s));
+        Drawer& D = G.env[k];
+        const std::string& me = r_->name_;
+        if (s.rfind("(ouvrir", 0) == 0) {
+            D.open = true; ++G.opens;
+            const long id = G.mon->create(me, k);
+            D.oblig = id;
+            Held h; h.k = k; h.d = G.mon->obs[id].d; h.ta = ta_;
+            r_->held[id] = h;
+            my_oblig_ = id;
+            sendXp(r_, me, "registre", "create " + std::to_string(id) + " " + std::to_string(k) + " " +
+                   std::to_string(h.d) + " " + me);
+        } else if (s.rfind("(fermer", 0) == 0) {
+            D.open = false; ++G.closes;
+            const long id = D.oblig;
+            if (id >= 0) {
+                G.mon->undo(id, me);
+                sendXp(r_, me, "registre", "done " + std::to_string(id));
+                auto it = r_->held.find(id);
+                if (it != r_->held.end()) {
+                    if (it->second.offer) it->second.offer->cancel();
+                    r_->held.erase(it);
+                }
+            }
+            D.oblig = -1;
+            if (k != cur_.k) { D.user.clear(); G.notify(); }
+        } else {
+            ++G.tasks_done;
+        }
+        G.notify();
+    }
+
+    /** Décision au seuil de l'action d'acquittement r_o. */
+    bool truncate() {
+        const long id = my_oblig_;
+        auto it = r_->held.find(id);
+        if (it == r_->held.end()) return false;
+        Held& h = it->second;
+        bool skip = false;
+        std::string handover;
+        switch (G.P.regime) {
+        case Regime::Strict: skip = false; break;
+        case Regime::Global: skip = true; break;
+        case Regime::Spec:   skip = !h.spec_target.empty(); handover = h.spec_target; break;
+        default:
+            switch (G.P.guard) {
+            case Guard::Full:       skip = h.discharged; break;
+            case Guard::Optimistic: skip = h.offered; break;
+            case Guard::Lazy:       skip = true; break;
+            }
+            if (h.discharged) handover = h.successor;
+        }
+        if (!skip) {
+            if (h.offer) h.offer->cancel();     // l'offre se ferme : on acquitte soi-même
+            return false;
+        }
+        // (A1) : le plan tronqué reste exécutable et atteint le but propre.
+        std::vector<std::string> trunc(steps_.begin(), steps_.begin() + ro_);
+        trunc.insert(trunc.end(), steps_.begin() + ro_ + 1, steps_.end());
+        Query q; q.state = state0_; q.goal = own_;
+        if (!G.planner->validate(trunc, q).valid) ++G.a1_fail;
+        if (G.mon->isDebtor(id, r_->name_)) ++G.illegit;   // troncature sans décharge
+        ++G.truncations;
+        if (h.offer) h.offer->cancel();
+        r_->held.erase(it);
+        handover_ = handover;
+        return true;
+    }
+
+    void endTask() {
+        for (int k : taken_) {
+            Drawer& D = G.env[k];
+            if (D.user != r_->name_) continue;
+            D.user = (k == cur_.k) ? handover_ : std::string();
+        }
+        handover_.clear();
+        if (G.P.regime == Regime::Avis)
+            sendXp(r_, r_->name_, "registre", "unsub " + std::to_string(cur_.k) + " " + r_->name_);
+        phase_ = Phase::Idle;
+        G.notify();
+        restart();
+    }
+
+    void sendAvisIfDue() {
+        if (G.P.regime != Regime::Avis) return;
+        const us t = nowUs(), lam = us(G.P.lambda_ms * MS);
+        for (auto& [id, h] : r_->held) {
+            if (h.avis_sent || h.discharged || h.ta == 0) continue;
+            if (t >= h.ta - lam && t < h.ta) {
+                h.avis_sent = true;
+                sendXp(r_, r_->name_, "registre", "avis " + std::to_string(id) + " " + std::to_string(h.k) + " " +
+                       std::to_string(h.ta) + " " + std::to_string(h.d) + " " + r_->name_);
+            }
+        }
+    }
+    us nextAvis() const {
+        if (G.P.regime != Regime::Avis) return INT64_MAX;
+        const us t = nowUs(), lam = us(G.P.lambda_ms * MS);
+        us best = INT64_MAX;
+        for (auto& [id, h] : r_->held)
+            if (!h.avis_sent && !h.discharged && h.ta > 0 && h.ta - lam > t) best = std::min(best, h.ta - lam);
+        return best;
+    }
+    void blockUntilAvis() {
+        const us a = nextAvis();
+        if (a == INT64_MAX) block(); else blockUntil(time::fromMicros(a));
+    }
+    void blockUntilStep() { blockUntil(time::fromMicros(std::min(step_end_, nextAvis()))); }
+
+    Robot* r_;
+    Phase phase_ = Phase::Idle;
+    TaskSpec cur_{};
+    bool finished_ = false, need_sent_ = false, blocked_deg_ = false;
+    us wait_start_ = 0, last_ = 0, step_end_ = 0, ta_ = 0;
+    std::vector<std::string> steps_, state0_, own_;
+    std::vector<int> taken_;
+    int step_ = -1, ro_ = -1;
+    long my_oblig_ = -1;
+    std::string handover_;
+};
+
+/** Messages « xp » adressés au robot. */
+class XpInbox : public Behaviour {
+public:
+    explicit XpInbox(Robot* r) : Behaviour(r), r_(r) {
+        listen(r->name_);
+        claim(messaging::MessageTemplate::forProtocol(XP));
+    }
+    void action() override {
+        while (auto m = receive()) {
+            std::istringstream in(m->getContent());
+            std::string op; in >> op;
+            if (op == "need") {
+                long id; int k; std::string req; in >> id >> k >> req;
+                r_->onNeed(id, req);
+            } else if (op == "avis") {
+                long id; int k; us ta, d; std::string deb; in >> id >> k >> ta >> d >> deb;
+                r_->onAvis(id, k, deb);
+            } else if (op == "interest") {
+                long id; std::string req; in >> id >> req;
+                r_->onNeed(id, req);
+            }
+        }
+        block();
+    }
+    bool done() override { return false; }
+private:
+    Robot* r_;
+};
+
+void Robot::setup() {
+    offers = new Offers(this, this, name_);
+    addBehaviour(offers);
+    addBehaviour(new XpInbox(this));
+    task_bhv = new TaskBhv(this);
+    addBehaviour(task_bhv);
+}
+
+// ── Domaine PDDL ────────────────────────────────────────────────────────────
+
+static std::string domainPddl() {
+    return R"((define (domain casier)
+  (:requirements :strips :typing)
+  (:types tiroir)
+  (:predicates (ferme ?t - tiroir) (ouvert ?t - tiroir) (accede ?t - tiroir)
+               (voisins ?g ?t ?d - tiroir))
+  (:action ouvrir
+    :parameters (?t ?g ?d - tiroir)
+    :precondition (and (ferme ?t) (voisins ?g ?t ?d) (ferme ?g) (ferme ?d))
+    :effect (and (ouvert ?t) (not (ferme ?t))))
+  (:action acceder
+    :parameters (?t - tiroir)
+    :precondition (ouvert ?t)
+    :effect (accede ?t))
+  (:action fermer
+    :parameters (?t - tiroir)
+    :precondition (ouvert ?t)
+    :effect (and (ferme ?t) (not (ouvert ?t)))))
+)";
+}
+
+static std::string problemPddl(int nT) {
+    std::ostringstream p;
+    p << "(define (problem casier-gen) (:domain casier)\n  (:objects bord";
+    for (int j = 0; j < nT; ++j) p << " " << tname(j);
+    p << " - tiroir)\n  (:init (ferme bord)";
+    for (int j = 0; j < nT; ++j) {
+        const std::string g = (j % G.P.tiroirs > 0) ? tname(j - 1) : "bord";
+        const std::string d = (j % G.P.tiroirs + 1 < G.P.tiroirs) ? tname(j + 1) : "bord";
+        p << " (ferme " << tname(j) << ") (voisins " << g << " " << tname(j) << " " << d << ")";
+    }
+    p << ")\n  (:goal (and (ferme t0))))\n";
+    return p.str();
+}
+
+// ── Programme ───────────────────────────────────────────────────────────────
+
+static void header() {
+    std::cout << "seed,regime,guard,modules,tiroirs,robots,think_s,delta_s,loss,"
+                 "tasks_arrived,tasks_done,opens,closes,obligations,transfers,truncations,"
+                 "redundant,ruptures,imputed_ok,illegit,a1_fail,degraded_s,wait_s,"
+                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s\n";
+}
+
+int main(int argc, char** argv) {
+    Params& P = G.P;
+    std::string trace;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--header") { header(); return 0; }
+        if (i + 1 >= argc) { std::cerr << "valeur manquante pour " << a << "\n"; return 1; }
+        const std::string v = argv[++i];
+        if      (a == "--seed")     P.seed = std::stoull(v);
+        else if (a == "--regime")   P.regime = v == "strict" ? Regime::Strict : v == "need" ? Regime::Need :
+                                               v == "avis" ? Regime::Avis : v == "spec" ? Regime::Spec : Regime::Global;
+        else if (a == "--guard")    P.guard = v == "full" ? Guard::Full : v == "optimistic" ? Guard::Optimistic : Guard::Lazy;
+        else if (a == "--modules")  P.modules = std::stoi(v);
+        else if (a == "--tiroirs")  P.tiroirs = std::stoi(v);
+        else if (a == "--robots")   P.robots = std::stoi(v);
+        else if (a == "--think")    P.think_s = std::stod(v);
+        else if (a == "--arrivals") P.arrivals_s = std::stod(v);
+        else if (a == "--delta")    P.delta_s = std::stod(v);
+        else if (a == "--dpan")     P.dpan_s = std::stod(v);
+        else if (a == "--loss")     P.loss = std::stod(v);
+        else if (a == "--lambda")   P.lambda_ms = std::stod(v);
+        else if (a == "--trace")    trace = v;
+        else { std::cerr << "option inconnue " << a << "\n"; return 1; }
+    }
+    Logger::getInstance().setLogLevel(LogLevel::WARNING);
+    std::ofstream out;
+    if (!trace.empty()) { out.open(trace); Logger::getInstance().setJsonSink(&out); }
+
+    const int nT = P.modules * P.tiroirs;
+    G.env.assign(nT, Drawer{});
+    G.planner = PddlPlanner::fromStrings(domainPddl(), problemPddl(nT));
+    Monitor mon; G.mon = &mon;
+
+    SimExecutor::Options o;
+    o.seed = P.seed;
+    o.default_link.delay = laws::uniform(std::chrono::microseconds(us(P.delay_lo_ms * MS)),
+                                         std::chrono::microseconds(us(P.delay_hi_ms * MS)));
+    o.default_link.loss = P.loss;
+    o.horizon = time::fromMicros(us((P.arrivals_s + 10 * P.delta_s) * SEC));
+    SimExecutor sim(o);
+    G.sim = &sim;
+
+    Registre reg; G.reg = &reg;
+    std::vector<std::unique_ptr<Robot>> robots;
+    for (int i = 0; i < P.robots; ++i) robots.push_back(std::make_unique<Robot>("r" + std::to_string(i)));
+    sim.add(reg);
+    for (auto& r : robots) sim.add(*r);
+    sim.run();
+    mon.eTick();
+    Logger::getInstance().setJsonSink(nullptr);
+
+    const auto st = sim.simTransport().stats();
+    const double end_s = double(nowUs()) / SEC;
+    std::cout << P.seed << ',' << name(P.regime) << ',' << name(P.guard) << ',' << P.modules << ','
+              << P.tiroirs << ',' << P.robots << ',' << P.think_s << ',' << P.delta_s << ',' << P.loss << ','
+              << G.tasks_arrived << ',' << G.tasks_done << ',' << G.opens << ',' << G.closes << ','
+              << mon.obs.size() << ',' << mon.transfers << ',' << G.truncations << ','
+              << mon.redundant << ',' << mon.ruptures << ',' << mon.imputed_ok << ',' << G.illegit << ','
+              << G.a1_fail << ',' << G.degraded_s << ',' << G.wait_s << ','
+              << (end_s > 0 ? mon.e_integral / end_s : 0) << ','
+              << (mon.acquitted ? mon.margin_s / mon.acquitted : 0) << ','
+              << st.sent << ',' << st.dropped << ',' << end_s << '\n';
+    return 0;
+}

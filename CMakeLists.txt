@@ -21,3 +21,7 @@ target_compile_definitions(smoke PRIVATE
     XP_DOMAINS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/domains")
 
 # Les expériences X1–X7 s'ajouteront ici (une cible par expérience).
+
+# Simulateur du casier : X1, X2, X3, X7 (et X6 en partie).
+add_executable(casier_sim src/xp/casier_sim.cpp)
+target_link_libraries(casier_sim PRIVATE gAgent::gagent gAgent::gagent_splanner)

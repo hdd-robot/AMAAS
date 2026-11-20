@@ -24,6 +24,46 @@ strict `ouvrir, acceder, fermer`. Il constate ensuite que `fermer` est
 retirable relativement au seul but propre, ce qui correspond au test
 (R1)–(R3). Il valide enfin le plan tronqué, ce qui correspond à (A1).
 
+## Simulateur du casier (`casier_sim`)
+
+Il y a M modules de T tiroirs. Ouvrir un tiroir exige que ses voisins dans
+le même module soient fermés. N robots reçoivent des tâches selon un
+processus de Poisson. Les tâches sont tirées de la graine, donc identiques
+d'un régime à l'autre : les mesures sont appariées.
+
+```bash
+./build/casier_sim --header
+./build/casier_sim --seed 1 --regime need --modules 5 --tiroirs 3 --robots 10 --think 30
+```
+
+Options : `--regime strict|need|avis|spec|global`, `--guard full|optimistic|lazy` (X7),
+`--modules`, `--tiroirs`, `--robots`, `--think` (s entre tâches d'un robot),
+`--arrivals` (s), `--delta` (échéance, s), `--dpan` (s), `--loss` (X2),
+`--lambda` (ms, avis), `--trace fichier.jsonl`.
+
+Balayage et agrégation :
+
+```bash
+scripts/sweep.sh results/x1.csv 100 --modules 5 --robots 10 --think 30 \
+    -- --regime strict -- --regime need -- --regime avis -- --regime spec -- --regime global
+python3 scripts/aggregate.py results/x1.csv --by regime
+```
+
+Colonnes produites :
+
+| Colonne | Contenu |
+|---|---|
+| `opens`, `closes` | actions physiques |
+| `transfers` | acceptations |
+| `truncations` | actions d'acquittement retirées |
+| `redundant` | acquittements par un autre que le débiteur (U) |
+| `ruptures`, `imputed_ok` | violations de V2, et celles où le registre désigne le bon débiteur |
+| `illegit` | troncatures alors que l'agent est encore débiteur |
+| `a1_fail` | plans tronqués invalides |
+| `degraded_s` | D |
+| `e_mean` | E |
+| `msgs_sent`, `msgs_dropped` | messages envoyés et perdus |
+
 ## Organisation
 
 ```
