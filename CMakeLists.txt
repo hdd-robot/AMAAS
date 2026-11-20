@@ -29,3 +29,7 @@ target_link_libraries(casier_sim PRIVATE gAgent::gagent gAgent::gagent_splanner)
 # Calibrage de Δ_com et Δ_plan en mode réel (un processus par agent, ZeroMQ).
 add_executable(calibrage src/xp/calibrage.cpp)
 target_link_libraries(calibrage PRIVATE gAgent::gagent gAgent::gagent_splanner)
+
+# Simulateur du distributeur : X5 (buts rendus atteignables, transferts partiels).
+add_executable(distrib_sim src/xp/distrib_sim.cpp)
+target_link_libraries(distrib_sim PRIVATE gAgent::gagent gAgent::gagent_splanner)
