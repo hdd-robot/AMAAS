@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# X1a (charge), X1b (échelle), X2 (pertes), X7 (gardes) — 100 graines chacune.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+R5=(strict need avis spec global)
+
+# X1a — charge : robots par tiroir de 0,2 à 2, 5 modules de 3 tiroirs (15 tiroirs)
+a=(); for n in 3 6 10 15 20 30; do for r in "${R5[@]}"; do a+=(-- --regime $r --robots $n); done; done
+scripts/sweep.sh results/x1a_charge.csv 100 --modules 5 --think 30 "${a[@]}"
+
+# X1b — échelle à charge fixe (2 robots pour 3 tiroirs)
+a=(); for sz in "2 1" "4 2" "10 5" "20 10" "40 20"; do set -- $sz
+  for r in "${R5[@]}"; do a+=(-- --regime $r --robots $1 --modules $2); done; done
+scripts/sweep.sh results/x1b_echelle.csv 100 --think 30 "${a[@]}"
+
+# X2 — pertes de messages
+a=(); for l in 0 0.1 0.2 0.3 0.4 0.5; do for r in strict need avis; do a+=(-- --regime $r --loss $l); done; done
+scripts/sweep.sh results/x2_pertes.csv 100 --modules 5 --robots 10 --think 30 "${a[@]}"
+
+# X7 — gardes de troncature (régime need), sans et avec pertes
+a=(-- --regime strict -- --regime strict --loss 0.2)
+for l in 0 0.2; do for g in full optimistic lazy; do a+=(-- --regime need --guard $g --loss $l); done; done
+scripts/sweep.sh results/x7_gardes.csv 100 --modules 5 --robots 10 --think 30 "${a[@]}"
