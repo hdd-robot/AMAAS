@@ -67,6 +67,8 @@ struct Params {
     double plan_lo_ms = 10, plan_hi_ms = 100;   // durée de décision (Δ_plan)
     double lambda_ms = 500;            // anticipation de l'avis
     double defect = 0;                 // proportion de robots non coopératifs (X4)
+    bool reliable = false;             // mises à jour du registre acquittées et réémises (X6)
+    double retx_ms = 200;              // délai de réémission
 };
 
 static const char* name(Regime r) {
@@ -210,7 +212,7 @@ static bool validLocal(const std::vector<std::string>& plan, const std::vector<s
 struct Monitor {
     struct Ob { int k; std::string origin, deb; us t, d; bool pending = true; };
     std::vector<Ob> obs;
-    long transfers = 0, redundant = 0, ruptures = 0, imputed_ok = 0, ruptures_defector = 0;
+    long transfers = 0, redundant = 0, ruptures = 0, imputed_ok = 0, ruptures_defector = 0, origin_ok = 0;
     double margin_s = 0; long acquitted = 0;
     // E : intégrale du nombre d'obligations portées par un autre que leur auteur
     double e_integral = 0; long nonorigin = 0; us e_last = 0;
@@ -259,7 +261,10 @@ static void sendXp(Agent* a, const std::string& from, const std::string& to,
 
 class Registre : public Agent {
 public:
-    struct Entry { int k; std::string deb; us d; bool pending = true; };
+    // version : instant de l'événement qui a fixé deb ; les mises à jour
+    // s'appliquent dans l'ordre des événements, non dans celui des arrivées.
+    struct Entry { int k = -1; std::string deb; us d = 0; bool pending = true; us version = -1; };
+    std::set<std::pair<std::string, long>> seen;     // (émetteur, numéro) déjà traités
     std::map<long, Entry> entries;
     std::map<int, std::vector<std::string>> needs;   // tiroir → demandeurs
     std::map<int, std::set<std::string>> subs;       // tiroir → abonnés
@@ -271,6 +276,7 @@ public:
         return it == entries.end() ? "" : it->second.deb;
     }
     void handle(const std::string& c);
+    void receiveMsg(const std::string& c, const std::string& from);
 };
 
 class RegistreBhv : public Behaviour {
@@ -280,7 +286,7 @@ public:
         claim(messaging::MessageTemplate::forProtocol(XP));
     }
     void action() override {
-        while (auto m = receive()) r_->handle(m->getContent());
+        while (auto m = receive()) r_->receiveMsg(m->getContent(), m->getSender().name);
         block();
     }
     bool done() override { return false; }
@@ -289,6 +295,19 @@ private:
 };
 
 void Registre::setup() { addBehaviour(new RegistreBhv(this)); }
+
+void Registre::receiveMsg(const std::string& c, const std::string& from) {
+    if (c.rfind("rel ", 0) == 0) {                 // mise à jour fiable : acquitter, dédoublonner
+        std::istringstream in(c.substr(4));
+        long seq; in >> seq;
+        sendXp(this, "registre", from, "ack " + std::to_string(seq));
+        if (!seen.insert({from, seq}).second) return;
+        std::string rest; std::getline(in, rest);
+        handle(rest.substr(rest.find_first_not_of(' ')));
+        return;
+    }
+    handle(c);
+}
 
 void Registre::handle(const std::string& c) {
     std::istringstream in(c);
@@ -299,25 +318,25 @@ void Registre::handle(const std::string& c) {
                 sendXp(this, "registre", e.deb, "need " + std::to_string(id) + " " + std::to_string(e.k) + " " + req);
     };
     if (op == "create") {
-        long id; int k; us d; std::string deb; in >> id >> k >> d >> deb;
-        entries[id] = Entry{k, deb, d, true};
-        fwdNeeds(id, entries[id]);
+        long id; int k; us d, t; std::string deb; in >> id >> k >> d >> deb >> t;
+        Entry& e = entries[id];                    // peut exister : acceptation arrivée avant
+        e.k = k; e.d = d;
+        if (t >= e.version) { e.deb = deb; e.version = t; }
+        if (e.pending) fwdNeeds(id, e);
     } else if (op == "accept") {
-        long id; std::string deb; in >> id >> deb;
-        auto it = entries.find(id);
-        if (it == entries.end() || !it->second.pending) return;
-        it->second.deb = deb;
-        fwdNeeds(id, it->second);
+        long id; std::string deb; us ta; in >> id >> deb >> ta;
+        Entry& e = entries[id];
+        if (ta >= e.version) { e.deb = deb; e.version = ta; }
+        if (e.pending && e.k >= 0) fwdNeeds(id, e);
     } else if (op == "done") {
         long id; in >> id;
-        auto it = entries.find(id);
-        if (it != entries.end()) it->second.pending = false;
+        entries[id].pending = false;
     } else if (op == "need") {
         int k; std::string req; in >> k >> req;
         auto& v = needs[k];
         if (std::find(v.begin(), v.end(), req) == v.end()) v.push_back(req);
         for (auto& [id, e] : entries)
-            if (e.pending && e.k == k && e.deb != req)
+            if (e.pending && e.k == k && !e.deb.empty() && e.deb != req)
                 sendXp(this, "registre", e.deb, "need " + std::to_string(id) + " " + std::to_string(k) + " " + req);
     } else if (op == "unneed") {
         int k; std::string req; in >> k >> req;
@@ -352,7 +371,8 @@ void Monitor::check(long id) {
     ++ruptures;
     auto it = G.robots.find(o.deb);
     if (it != G.robots.end() && it->second->defector) ++ruptures_defector;
-    if (G.reg->debtorOf(id) == o.deb) ++imputed_ok;   // le registre désigne le bon débiteur
+    if (G.reg->debtorOf(id) == o.deb) ++imputed_ok;
+    if (o.origin == o.deb) ++origin_ok;           // sans registre : le tiers désigne l'auteur visible   // le registre désigne le bon débiteur
 }
 
 // ── Robot ───────────────────────────────────────────────────────────────────
@@ -422,6 +442,10 @@ public:
     bool deciding = false;             // une décision d'acceptation est en cours
 
     void tryPropose(long id);
+    void sendReg(const std::string& content);
+    std::map<long, std::pair<std::string, us>> unacked;   // numéro → (contenu, prochaine réémission)
+    long reg_seq = 0;
+    Behaviour* retx = nullptr;
     void onNeed(long id, const std::string& req);
     void onAvis(long id, int k, const std::string& deb);
     void decide(const std::string& conv, long id, int k, us d, us ta, us wcet);
@@ -543,7 +567,7 @@ void Robot::decide(const std::string& conv, long id, int k, us d, us ta, us wcet
     G.mon->transfer(id, name_);
     Held h; h.k = k; h.d = d; h.ta = std::max(t, ta) + cur_w;
     held[id] = h;
-    sendXp(this, name_, "registre", "accept " + std::to_string(id) + " " + name_);
+    sendReg("accept " + std::to_string(id) + " " + name_ + " " + std::to_string(t));
     task_bhv->restart();
 }
 
@@ -683,14 +707,14 @@ private:
             Held h; h.k = k; h.d = G.mon->obs[id].d; h.ta = ta_;
             r_->held[id] = h;
             my_oblig_ = id;
-            sendXp(r_, me, "registre", "create " + std::to_string(id) + " " + std::to_string(k) + " " +
-                   std::to_string(h.d) + " " + me);
+            r_->sendReg("create " + std::to_string(id) + " " + std::to_string(k) + " " +
+                        std::to_string(h.d) + " " + me + " " + std::to_string(G.mon->obs[id].t));
         } else if (s.rfind("(fermer", 0) == 0) {
             D.open = false; ++G.closes;
             const long id = D.oblig;
             if (id >= 0) {
                 G.mon->undo(id, me);
-                sendXp(r_, me, "registre", "done " + std::to_string(id));
+                r_->sendReg("done " + std::to_string(id));
                 auto it = r_->held.find(id);
                 if (it != r_->held.end()) {
                     if (it->second.offer) it->second.offer->cancel();
@@ -824,6 +848,9 @@ public:
             } else if (op == "avis") {
                 long id; int k; us ta, d; std::string deb; in >> id >> k >> ta >> d >> deb;
                 r_->onAvis(id, k, deb);
+            } else if (op == "ack") {
+                long seq; in >> seq;
+                r_->unacked.erase(seq);
             } else if (op == "interest") {
                 long id; std::string req; in >> id >> req;
                 r_->onNeed(id, req);
@@ -836,7 +863,38 @@ private:
     Robot* r_;
 };
 
+/** Réémission des mises à jour du registre non acquittées. */
+class Retx : public Behaviour {
+public:
+    explicit Retx(Robot* r) : Behaviour(r), r_(r) {}
+    void action() override {
+        const us t = nowUs();
+        us next = INT64_MAX;
+        for (auto& [seq, p] : r_->unacked) {
+            if (p.second <= t) {
+                sendXp(r_, r_->name_, "registre", "rel " + std::to_string(seq) + " " + p.first);
+                p.second = t + us(G.P.retx_ms * MS);
+            }
+            next = std::min(next, p.second);
+        }
+        if (next == INT64_MAX) block(); else blockUntil(time::fromMicros(next));
+    }
+    bool done() override { return false; }
+private:
+    Robot* r_;
+};
+
+void Robot::sendReg(const std::string& content) {
+    if (!G.P.reliable) { sendXp(this, name_, "registre", content); return; }
+    const long seq = ++reg_seq;
+    sendXp(this, name_, "registre", "rel " + std::to_string(seq) + " " + content);
+    unacked[seq] = {content, nowUs() + us(G.P.retx_ms * MS)};
+    retx->restart();
+}
+
 void Robot::setup() {
+    retx = new Retx(this);
+    addBehaviour(retx);
     offers = new Offers(this, this, name_);
     addBehaviour(offers);
     addBehaviour(new XpInbox(this));
@@ -887,7 +945,7 @@ static void header() {
     std::cout << "seed,regime,guard,modules,tiroirs,robots,think_s,delta_s,loss,"
                  "tasks_arrived,tasks_done,opens,closes,obligations,transfers,truncations,"
                  "redundant,ruptures,imputed_ok,illegit,a1_fail,degraded_s,wait_s,"
-                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock,defect,ruptures_defector,defector_skips\n";
+                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock,defect,ruptures_defector,defector_skips,reliable,origin_ok\n";
 }
 
 int main(int argc, char** argv) {
@@ -912,6 +970,7 @@ int main(int argc, char** argv) {
         else if (a == "--loss")     P.loss = std::stod(v);
         else if (a == "--lambda")   P.lambda_ms = std::stod(v);
         else if (a == "--defect")   P.defect = std::stod(v);
+        else if (a == "--reliable") P.reliable = std::stoi(v) != 0;
         else if (a == "--trace")    trace = v;
         else { std::cerr << "option inconnue " << a << "\n"; return 1; }
     }
@@ -970,6 +1029,6 @@ int main(int argc, char** argv) {
               << G.a1_fail << ',' << G.degraded_s << ',' << G.wait_s << ','
               << (end_s > 0 ? mon.e_integral / end_s : 0) << ','
               << (mon.acquitted ? mon.margin_s / mon.acquitted : 0) << ','
-              << st.sent << ',' << st.dropped << ',' << end_s << ',' << stuck << ',' << deadlock << ',' << P.defect << ',' << mon.ruptures_defector << ',' << G.defector_skips << '\n';
+              << st.sent << ',' << st.dropped << ',' << end_s << ',' << stuck << ',' << deadlock << ',' << P.defect << ',' << mon.ruptures_defector << ',' << G.defector_skips << ',' << P.reliable << ',' << mon.origin_ok << '\n';
     return 0;
 }

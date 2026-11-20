@@ -28,3 +28,8 @@ a=(); for p in 0 0.1 0.2 0.3 0.5; do
   a+=(-- --regime strict --defect $p --loss 0.2 -- --regime need --defect $p --loss 0.2)
 done
 scripts/sweep.sh results/x4_defaillants.csv 100 --modules 5 --robots 10 --think 30 "${a[@]}"
+
+# X6 — le tiers absent : registre non fiable ou fiable, sous pertes (20 % de non-coopératifs pour avoir des ruptures)
+a=(); for l in 0 0.1 0.2 0.3 0.5; do for rel in 0 1; do for r in strict need; do
+  a+=(-- --regime $r --loss $l --reliable $rel); done; done; done
+scripts/sweep.sh results/x6_registre.csv 100 --modules 5 --robots 10 --think 30 --defect 0.2 "${a[@]}"
