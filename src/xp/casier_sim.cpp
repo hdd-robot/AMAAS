@@ -95,6 +95,7 @@ struct Ctx {
     Monitor* mon = nullptr;
     Registre* reg = nullptr;
     std::shared_ptr<PddlPlanner> planner;
+    std::map<std::string, const struct RobotView*> robots;   // pour la remise du tiroir
     // compteurs physiques
     long opens = 0, closes = 0, tasks_arrived = 0, tasks_done = 0;
     long a1_fail = 0, illegit = 0, truncations = 0;
@@ -386,7 +387,10 @@ struct Held {
 
 struct TaskSpec { us arrival; int k; us w; };
 
-class Robot : public Agent {
+/** Ce qu'un robot voit physiquement d'un autre : attend-il ce tiroir ? */
+struct RobotView { bool waiting = false; int cur_k = -1; };
+
+class Robot : public Agent, public RobotView {
 public:
     explicit Robot(const std::string& n) : rng_(random::Rng::derive(G.P.seed, "robot-" + n)) {
         setAgentName(n); name_ = n;
@@ -400,6 +404,7 @@ public:
             const double w = G.P.w_lo + (G.P.w_hi - G.P.w_lo) * rng_.uniform01();
             tasks.push_back({us(t * SEC), k, us(w * SEC)});
         }
+        G.tasks_arrived += long(tasks.size());   // tâches générées
     }
     void setup() override;
 
@@ -409,7 +414,7 @@ public:
     Offers* offers = nullptr;
     Behaviour* task_bhv = nullptr;
     // tâche courante
-    bool waiting = false; int cur_k = -1; us cur_w = 0;
+    us cur_w = 0;
     bool deciding = false;             // une décision d'acceptation est en cours
 
     void tryPropose(long id);
@@ -551,7 +556,6 @@ public:
             const TaskSpec& ts = r_->tasks.front();
             if (t < ts.arrival) { blockUntil(time::fromMicros(ts.arrival)); return; }
             cur_ = ts; r_->tasks.pop_front();
-            ++G.tasks_arrived;
             r_->waiting = true; r_->cur_k = cur_.k; r_->cur_w = cur_.w;
             need_sent_ = false; wait_start_ = t; last_ = t; blocked_deg_ = false;
             if (G.P.regime == Regime::Avis)
@@ -737,7 +741,15 @@ private:
         for (int k : taken_) {
             Drawer& D = G.env[k];
             if (D.user != r_->name_) continue;
-            D.user = (k == cur_.k) ? handover_ : std::string();
+            // Remise au successeur seulement s'il attend encore ce tiroir : il a
+            // pu l'obtenir entre-temps autrement (tiroir laissé ouvert après
+            // une acceptation perdue) et être passé à une autre tâche.
+            std::string to;
+            if (k == cur_.k && !handover_.empty()) {
+                auto it = G.robots.find(handover_);
+                if (it != G.robots.end() && it->second->waiting && it->second->cur_k == k) to = handover_;
+            }
+            D.user = to;
         }
         handover_.clear();
         if (G.P.regime == Regime::Avis)
@@ -865,7 +877,7 @@ static void header() {
     std::cout << "seed,regime,guard,modules,tiroirs,robots,think_s,delta_s,loss,"
                  "tasks_arrived,tasks_done,opens,closes,obligations,transfers,truncations,"
                  "redundant,ruptures,imputed_ok,illegit,a1_fail,degraded_s,wait_s,"
-                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s\n";
+                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock\n";
 }
 
 int main(int argc, char** argv) {
@@ -914,11 +926,26 @@ int main(int argc, char** argv) {
     std::vector<std::unique_ptr<Robot>> robots;
     for (int i = 0; i < P.robots; ++i) robots.push_back(std::make_unique<Robot>("r" + std::to_string(i)));
     sim.add(reg);
+    for (auto& r : robots) G.robots[r->name_] = r.get();
     for (auto& r : robots) sim.add(*r);
     sim.run();
+    if (std::getenv("XP_DEBUG")) {
+        for (int k = 0; k < nT; ++k)
+            if (!G.env[k].user.empty() || G.env[k].open)
+                std::cerr << tname(k) << " open=" << G.env[k].open << " user=" << G.env[k].user << " oblig=" << G.env[k].oblig << "\n";
+        for (auto& r : robots)
+            std::cerr << r->name_ << " waiting=" << r->waiting << " k=" << r->cur_k << " deciding=" << r->deciding
+                      << " held=" << r->held.size() << " tasks_left=" << r->tasks.size() << "\n";
+    }
+    if (sim.livelockDetected()) std::cerr << "LIVELOCK à " << nowUs() / 1e6 << " s\n";
     mon.eTick();
     Logger::getInstance().setJsonSink(nullptr);
 
+    // Robots bloqués à la fin : tâches restantes ou attente sans issue.
+    long stuck = 0;
+    for (auto& r : robots) if (r->waiting || !r->tasks.empty()) ++stuck;
+    // Interblocage : plus aucun événement avant l'horizon alors qu'il reste du travail.
+    const bool deadlock = stuck > 0 && nowUs() < time::toMicros(o.horizon) - SEC;
     const auto st = sim.simTransport().stats();
     const double end_s = double(nowUs()) / SEC;
     std::cout << P.seed << ',' << name(P.regime) << ',' << name(P.guard) << ',' << P.modules << ','
@@ -929,6 +956,6 @@ int main(int argc, char** argv) {
               << G.a1_fail << ',' << G.degraded_s << ',' << G.wait_s << ','
               << (end_s > 0 ? mon.e_integral / end_s : 0) << ','
               << (mon.acquitted ? mon.margin_s / mon.acquitted : 0) << ','
-              << st.sent << ',' << st.dropped << ',' << end_s << '\n';
+              << st.sent << ',' << st.dropped << ',' << end_s << ',' << stuck << ',' << deadlock << '\n';
     return 0;
 }

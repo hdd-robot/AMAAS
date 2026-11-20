@@ -3,7 +3,7 @@
 
     aggregate.py results/x1.csv [--by regime,guard,robots,modules,loss]
 
-W (travail évité) est calculé par graine, relativement au régime strict de la
+W (travail évité, en actions physiques par tâche terminée) est calculé par graine, relativement au régime strict de la
 même graine et de la même configuration (mesures appariées).
 """
 import csv, math, sys
@@ -30,19 +30,20 @@ def main():
     strict = {}
     for r in rows:
         if r['regime'] == 'strict':
-            strict[(r['seed'],) + tuple(r[k] for k in ctx)] = float(r['opens']) + float(r['closes'])
+            done = float(r['tasks_done'])
+            strict[(r['seed'],) + tuple(r[k] for k in ctx)] = (float(r['opens']) + float(r['closes'])) / done
     groups = defaultdict(list)
     for r in rows: groups[tuple(r[k] for k in by)].append(r)
     cols = [('W', None), ('ruptures', 'ruptures'), ('illegit', 'illegit'), ('redundant', 'redundant'),
             ('transfers', 'transfers'), ('D_s', 'degraded_s'), ('msg/obl', None), ('E', 'e_mean'),
-            ('B', None)]
+            ('B', None), ('deadlock', 'deadlock')]
     print(','.join(by + ['n'] + [f'{c}_mean,{c}_ci95' for c, _ in cols]))
     for key in sorted(groups):
         g = groups[key]
         vals = defaultdict(list)
         for r in g:
             ref = strict.get((r['seed'],) + tuple(r[k] for k in ctx))
-            act = float(r['opens']) + float(r['closes'])
+            act = (float(r['opens']) + float(r['closes'])) / float(r['tasks_done'])   # par tâche terminée
             if ref: vals['W'].append(1 - act / ref)
             ob = float(r['obligations'])
             vals['msg/obl'].append(float(r['msgs_sent']) / ob if ob else 0)
