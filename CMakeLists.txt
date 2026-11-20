@@ -25,3 +25,7 @@ target_compile_definitions(smoke PRIVATE
 # Simulateur du casier : X1, X2, X3, X7 (et X6 en partie).
 add_executable(casier_sim src/xp/casier_sim.cpp)
 target_link_libraries(casier_sim PRIVATE gAgent::gagent gAgent::gagent_splanner)
+
+# Calibrage de Δ_com et Δ_plan en mode réel (un processus par agent, ZeroMQ).
+add_executable(calibrage src/xp/calibrage.cpp)
+target_link_libraries(calibrage PRIVATE gAgent::gagent gAgent::gagent_splanner)

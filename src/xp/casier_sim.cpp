@@ -66,6 +66,7 @@ struct Params {
     double delay_lo_ms = 5, delay_hi_ms = 50;
     double plan_lo_ms = 10, plan_hi_ms = 100;   // durée de décision (Δ_plan)
     double lambda_ms = 500;            // anticipation de l'avis
+    std::string calib;                 // préfixe des mesures de calibrage (lois empiriques)
     double defect = 0;                 // proportion de robots non coopératifs (X4)
     bool reliable = false;             // mises à jour du registre acquittées et réémises (X6)
     double retx_ms = 200;              // délai de réémission
@@ -101,6 +102,7 @@ struct Ctx {
     Monitor* mon = nullptr;
     Registre* reg = nullptr;
     std::shared_ptr<PddlPlanner> planner;
+    std::optional<laws::DelayLaw> plan_law;                 // durée de décision
     std::map<std::string, const RobotView*> robots;   // pour la remise du tiroir
     // compteurs physiques
     long opens = 0, closes = 0, tasks_arrived = 0, tasks_done = 0;
@@ -527,6 +529,7 @@ ProposeResponder::Decision Offers::evaluateProposal(const ACLMessage& p) {
                 const int k = k_; const us w = r_->cur_w;
                 const std::vector<std::string> state = moduleState(k, k);   // k sera ouvert
                 AsyncOptions o;
+                if (G.plan_law) o.sim_duration = *G.plan_law; else
                 o.sim_duration = laws::uniform(std::chrono::microseconds(us(G.P.plan_lo_ms * MS)),
                                                std::chrono::microseconds(us(G.P.plan_hi_ms * MS)));
                 o.label = "plan-acceptation";
@@ -945,7 +948,7 @@ static void header() {
     std::cout << "seed,regime,guard,modules,tiroirs,robots,think_s,delta_s,loss,"
                  "tasks_arrived,tasks_done,opens,closes,obligations,transfers,truncations,"
                  "redundant,ruptures,imputed_ok,illegit,a1_fail,degraded_s,wait_s,"
-                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock,defect,ruptures_defector,defector_skips,reliable,origin_ok\n";
+                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock,defect,ruptures_defector,defector_skips,reliable,origin_ok,calib\n";
 }
 
 int main(int argc, char** argv) {
@@ -969,6 +972,7 @@ int main(int argc, char** argv) {
         else if (a == "--dpan")     P.dpan_s = std::stod(v);
         else if (a == "--loss")     P.loss = std::stod(v);
         else if (a == "--lambda")   P.lambda_ms = std::stod(v);
+        else if (a == "--calib")    P.calib = v;
         else if (a == "--defect")   P.defect = std::stod(v);
         else if (a == "--reliable") P.reliable = std::stoi(v) != 0;
         else if (a == "--trace")    trace = v;
@@ -985,7 +989,19 @@ int main(int argc, char** argv) {
 
     SimExecutor::Options o;
     o.seed = P.seed;
-    o.default_link.delay = laws::uniform(std::chrono::microseconds(us(P.delay_lo_ms * MS)),
+    // Lois empiriques mesurées en mode réel (calibrage), sinon lois nominales.
+    auto samples = [&](const std::string& kind) {
+        std::vector<std::chrono::microseconds> v;
+        for (const char* suf : {".recepteur", ".emetteur"}) {
+            std::ifstream in(P.calib + suf);
+            std::string k; long x;
+            while (in >> k >> x) if (k == kind) v.emplace_back(x);
+        }
+        if (v.empty()) { std::cerr << "calibrage : aucune mesure " << kind << " dans " << P.calib << "\n"; std::exit(1); }
+        return v;
+    };
+    if (!P.calib.empty()) G.plan_law = laws::empirical(samples("plan"));
+    o.default_link.delay = !P.calib.empty() ? laws::empirical(samples("com")) : laws::uniform(std::chrono::microseconds(us(P.delay_lo_ms * MS)),
                                          std::chrono::microseconds(us(P.delay_hi_ms * MS)));
     o.default_link.loss = P.loss;
     o.horizon = time::fromMicros(us((P.arrivals_s + 10 * P.delta_s) * SEC));
@@ -1029,6 +1045,6 @@ int main(int argc, char** argv) {
               << G.a1_fail << ',' << G.degraded_s << ',' << G.wait_s << ','
               << (end_s > 0 ? mon.e_integral / end_s : 0) << ','
               << (mon.acquitted ? mon.margin_s / mon.acquitted : 0) << ','
-              << st.sent << ',' << st.dropped << ',' << end_s << ',' << stuck << ',' << deadlock << ',' << P.defect << ',' << mon.ruptures_defector << ',' << G.defector_skips << ',' << P.reliable << ',' << mon.origin_ok << '\n';
+              << st.sent << ',' << st.dropped << ',' << end_s << ',' << stuck << ',' << deadlock << ',' << P.defect << ',' << mon.ruptures_defector << ',' << G.defector_skips << ',' << P.reliable << ',' << mon.origin_ok << ',' << (P.calib.empty() ? 0 : 1) << '\n';
     return 0;
 }
