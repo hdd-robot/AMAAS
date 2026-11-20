@@ -21,3 +21,10 @@ scripts/sweep.sh results/x2_pertes.csv 100 --modules 5 --robots 10 --think 30 "$
 a=(-- --regime strict -- --regime strict --loss 0.2)
 for l in 0 0.2; do for g in full optimistic lazy; do a+=(-- --regime need --guard $g --loss $l); done; done
 scripts/sweep.sh results/x7_gardes.csv 100 --modules 5 --robots 10 --think 30 "${a[@]}"
+
+# X4 — robots non coopératifs : acceptent, puis n'acquittent jamais
+a=(); for p in 0 0.1 0.2 0.3 0.5; do
+  for r in strict need avis; do a+=(-- --regime $r --defect $p); done
+  a+=(-- --regime strict --defect $p --loss 0.2 -- --regime need --defect $p --loss 0.2)
+done
+scripts/sweep.sh results/x4_defaillants.csv 100 --modules 5 --robots 10 --think 30 "${a[@]}"

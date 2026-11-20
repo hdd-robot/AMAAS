@@ -66,6 +66,7 @@ struct Params {
     double delay_lo_ms = 5, delay_hi_ms = 50;
     double plan_lo_ms = 10, plan_hi_ms = 100;   // durée de décision (Δ_plan)
     double lambda_ms = 500;            // anticipation de l'avis
+    double defect = 0;                 // proportion de robots non coopératifs (X4)
 };
 
 static const char* name(Regime r) {
@@ -85,6 +86,9 @@ struct Drawer {
     long oblig = -1;      // obligation pendante sur ce tiroir (au plus une)
 };
 
+/** Ce qu'un robot voit physiquement d'un autre (attend-il ce tiroir ?) ; défaillance pour le moniteur. */
+struct RobotView { bool waiting = false; int cur_k = -1; bool defector = false; };
+
 struct Monitor;
 class Registre;
 struct Ctx {
@@ -95,10 +99,10 @@ struct Ctx {
     Monitor* mon = nullptr;
     Registre* reg = nullptr;
     std::shared_ptr<PddlPlanner> planner;
-    std::map<std::string, const struct RobotView*> robots;   // pour la remise du tiroir
+    std::map<std::string, const RobotView*> robots;   // pour la remise du tiroir
     // compteurs physiques
     long opens = 0, closes = 0, tasks_arrived = 0, tasks_done = 0;
-    long a1_fail = 0, illegit = 0, truncations = 0;
+    long a1_fail = 0, illegit = 0, truncations = 0, defector_skips = 0;
     double degraded_s = 0, wait_s = 0;
     void notify() { for (auto* b : waiters) b->restart(); }
 } G;
@@ -206,7 +210,7 @@ static bool validLocal(const std::vector<std::string>& plan, const std::vector<s
 struct Monitor {
     struct Ob { int k; std::string origin, deb; us t, d; bool pending = true; };
     std::vector<Ob> obs;
-    long transfers = 0, redundant = 0, ruptures = 0, imputed_ok = 0;
+    long transfers = 0, redundant = 0, ruptures = 0, imputed_ok = 0, ruptures_defector = 0;
     double margin_s = 0; long acquitted = 0;
     // E : intégrale du nombre d'obligations portées par un autre que leur auteur
     double e_integral = 0; long nonorigin = 0; us e_last = 0;
@@ -346,6 +350,8 @@ void Monitor::check(long id) {
     Ob& o = obs[id];
     if (!o.pending) return;
     ++ruptures;
+    auto it = G.robots.find(o.deb);
+    if (it != G.robots.end() && it->second->defector) ++ruptures_defector;
     if (G.reg->debtorOf(id) == o.deb) ++imputed_ok;   // le registre désigne le bon débiteur
 }
 
@@ -387,8 +393,6 @@ struct Held {
 
 struct TaskSpec { us arrival; int k; us w; };
 
-/** Ce qu'un robot voit physiquement d'un autre : attend-il ce tiroir ? */
-struct RobotView { bool waiting = false; int cur_k = -1; };
 
 class Robot : public Agent, public RobotView {
 public:
@@ -709,6 +713,12 @@ private:
         Held& h = it->second;
         bool skip = false;
         std::string handover;
+        if (r_->defector) {                  // non coopératif : n'acquitte jamais
+            if (h.offer) h.offer->cancel();
+            r_->held.erase(it);
+            ++G.defector_skips;
+            return true;
+        }
         switch (G.P.regime) {
         case Regime::Strict: skip = false; break;
         case Regime::Global: skip = true; break;
@@ -877,7 +887,7 @@ static void header() {
     std::cout << "seed,regime,guard,modules,tiroirs,robots,think_s,delta_s,loss,"
                  "tasks_arrived,tasks_done,opens,closes,obligations,transfers,truncations,"
                  "redundant,ruptures,imputed_ok,illegit,a1_fail,degraded_s,wait_s,"
-                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock\n";
+                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock,defect,ruptures_defector,defector_skips\n";
 }
 
 int main(int argc, char** argv) {
@@ -901,6 +911,7 @@ int main(int argc, char** argv) {
         else if (a == "--dpan")     P.dpan_s = std::stod(v);
         else if (a == "--loss")     P.loss = std::stod(v);
         else if (a == "--lambda")   P.lambda_ms = std::stod(v);
+        else if (a == "--defect")   P.defect = std::stod(v);
         else if (a == "--trace")    trace = v;
         else { std::cerr << "option inconnue " << a << "\n"; return 1; }
     }
@@ -926,6 +937,9 @@ int main(int argc, char** argv) {
     std::vector<std::unique_ptr<Robot>> robots;
     for (int i = 0; i < P.robots; ++i) robots.push_back(std::make_unique<Robot>("r" + std::to_string(i)));
     sim.add(reg);
+    // Les ⌊defect·N⌉ premiers robots sont non coopératifs.
+    const int nd = int(std::lround(P.defect * P.robots));
+    for (int i = 0; i < nd && i < P.robots; ++i) robots[i]->defector = true;
     for (auto& r : robots) G.robots[r->name_] = r.get();
     for (auto& r : robots) sim.add(*r);
     sim.run();
@@ -945,7 +959,7 @@ int main(int argc, char** argv) {
     long stuck = 0;
     for (auto& r : robots) if (r->waiting || !r->tasks.empty()) ++stuck;
     // Interblocage : plus aucun événement avant l'horizon alors qu'il reste du travail.
-    const bool deadlock = stuck > 0 && nowUs() < time::toMicros(o.horizon) - SEC;
+    const bool deadlock = stuck > 0 && nowUs() < time::toMicros(o.horizon) - us(P.delta_s * SEC);
     const auto st = sim.simTransport().stats();
     const double end_s = double(nowUs()) / SEC;
     std::cout << P.seed << ',' << name(P.regime) << ',' << name(P.guard) << ',' << P.modules << ','
@@ -956,6 +970,6 @@ int main(int argc, char** argv) {
               << G.a1_fail << ',' << G.degraded_s << ',' << G.wait_s << ','
               << (end_s > 0 ? mon.e_integral / end_s : 0) << ','
               << (mon.acquitted ? mon.margin_s / mon.acquitted : 0) << ','
-              << st.sent << ',' << st.dropped << ',' << end_s << ',' << stuck << ',' << deadlock << '\n';
+              << st.sent << ',' << st.dropped << ',' << end_s << ',' << stuck << ',' << deadlock << ',' << P.defect << ',' << mon.ruptures_defector << ',' << G.defector_skips << '\n';
     return 0;
 }

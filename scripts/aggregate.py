@@ -26,7 +26,7 @@ def main():
     by = ['regime', 'guard', 'modules', 'tiroirs', 'robots', 'think_s', 'delta_s', 'loss']
     if '--by' in sys.argv: by = sys.argv[sys.argv.index('--by') + 1].split(',')
     rows = list(csv.DictReader(open(path)))
-    ctx = [k for k in ['modules', 'tiroirs', 'robots', 'think_s', 'delta_s', 'loss'] if k in rows[0]]
+    ctx = [k for k in ['modules', 'tiroirs', 'robots', 'think_s', 'delta_s', 'loss', 'defect'] if k in rows[0]]
     strict = {}
     for r in rows:
         if r['regime'] == 'strict':
@@ -36,7 +36,7 @@ def main():
     for r in rows: groups[tuple(r[k] for k in by)].append(r)
     cols = [('W', None), ('ruptures', 'ruptures'), ('illegit', 'illegit'), ('redundant', 'redundant'),
             ('transfers', 'transfers'), ('D_s', 'degraded_s'), ('msg/obl', None), ('E', 'e_mean'),
-            ('B', None), ('deadlock', 'deadlock')]
+            ('B', None)]
     print(','.join(by + ['n'] + [f'{c}_mean,{c}_ci95' for c, _ in cols]))
     for key in sorted(groups):
         g = groups[key]
