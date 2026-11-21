@@ -30,7 +30,7 @@ retirable relativement au seul but propre, ce qui correspond au test
 
 | Programme | Rôle |
 |---|---|
-| `casier_sim` | casier (X1–X4, X6, X7) ; simulation, ou mode réel avec `--real <dossier>` |
+| `casier_sim` | casier (X1–X4, X6–X8) ; simulation, ou mode réel avec `--real <dossier>` |
 | `distrib_sim` | distributeur (X5) |
 | `calibrage` | mesure de Δ_com et Δ_plan en mode réel (section 9.5) |
 | `smoke` | test de bout en bout de la chaîne de planification |
@@ -47,7 +47,7 @@ d'un régime à l'autre : les mesures sont appariées.
 ./build/casier_sim --seed 1 --regime need --modules 5 --tiroirs 3 --robots 10 --think 30
 ```
 
-Options principales : `--regime strict|need|avis|spec|global`,
+Options principales : `--regime strict|need|avis|spec|global|bail`,
 `--guard full|optimistic|lazy` (X7), `--modules`, `--tiroirs`, `--robots`,
 `--think` (s entre tâches d'un robot), `--delta` (échéance, s), `--dpan` (s),
 `--loss` (X2, X6), `--lambda` (ms, avis), `--defect`, `--fault-rate`,
@@ -106,6 +106,8 @@ Colonnes principales produites par `casier_sim` :
 | `degraded_s` | D |
 | `e_mean`, `margin_mean_s` | E, L |
 | `msgs_sent`, `msgs_dropped` | messages envoyés et perdus (C = messages par obligation) |
+| `life_max_s` | plus longue durée pendant laquelle une obligation reste pendante (X8) |
+| `lease_late` | fermetures après l'expiration du bail du porteur (X8) |
 
 ## Organisation
 
@@ -128,6 +130,7 @@ results/        résultats bruts (non versionnés, sauf results/calib/)
 | X5 | QR5 | proportion de magasiniers (`BIN=distrib_sim`) | B supérieur au strict |
 | X6 | QR3 | registre absent, simple ou fiable ; pertes | le tiers identifie le débiteur avec un registre fiable |
 | X7 | QR2 | garde complète, optimiste ou paresseuse | R = 0 seulement avec la garde complète |
+| X8 | QR4, QR5 | bail renouvelé (`--regime bail`) contre transfert ; charge, échéance | W comparable, aucun bail dépassé, mais R > 0 au regard de l'échéance initiale |
 
 Protocole : 100 graines par configuration, moyenne et IC à 95 %, mêmes
 graines pour tous les régimes ; toute exécution simulée est rejouable à

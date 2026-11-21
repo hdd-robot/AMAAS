@@ -63,7 +63,7 @@ static constexpr us MS  = 1'000;
 
 // ── Paramètres ──────────────────────────────────────────────────────────────
 
-enum class Regime { Strict, Need, Avis, Spec, Global };
+enum class Regime { Strict, Need, Avis, Spec, Global, Bail };
 enum class Guard  { Full, Optimistic, Lazy };
 
 struct Params {
@@ -95,7 +95,8 @@ struct Params {
 
 static const char* name(Regime r) {
     switch (r) { case Regime::Strict: return "strict"; case Regime::Need: return "need";
-    case Regime::Avis: return "avis"; case Regime::Spec: return "spec"; default: return "global"; }
+    case Regime::Avis: return "avis"; case Regime::Spec: return "spec"; case Regime::Bail: return "bail";
+    default: return "global"; }
 }
 static const char* name(Guard g) {
     switch (g) { case Guard::Full: return "full"; case Guard::Optimistic: return "optimistic";
@@ -149,6 +150,7 @@ struct RobotView {
 
 struct Monitor;
 class Registre;
+class Robot;
 struct Ctx {
     Params P;
     SimExecutor* sim = nullptr;
@@ -166,9 +168,11 @@ struct Ctx {
     std::optional<random::Rng> intrus_rng;
     long intrusions = 0, faults = 0;
     std::map<std::string, const RobotView*> robots;   // pour la remise du tiroir
+    std::map<std::string, Robot*> robot_ptr;          // régime à bail : réattribution par le gestionnaire
     // compteurs physiques
     long opens = 0, closes = 0, tasks_arrived = 0, tasks_done = 0;
     long a1_fail = 0, illegit = 0, truncations = 0, defector_skips = 0;
+    long lease_late = 0;               // fermetures après l'expiration du bail du porteur
     double degraded_s = 0, wait_s = 0;
     void notify() { if (!real) for (auto* b : waiters) b->restart(); }
 } G;
@@ -304,6 +308,7 @@ struct Monitor {
     long transfers = 0, redundant = 0, ruptures = 0, imputed_ok = 0, ruptures_defector = 0, origin_ok = 0,
          ruptures_faulty = 0, ruptures_intruded = 0, ruptures_chain_faulty = 0;
     double margin_s = 0; long acquitted = 0;
+    double life_max_s = 0;             // plus longue durée entre création et acquittement (ou fin)
     // E : intégrale du nombre d'obligations portées par un autre que leur auteur
     double e_integral = 0; long nonorigin = 0; us e_last = 0;
 
@@ -329,6 +334,7 @@ struct Monitor {
         if (o.deb != o.origin) --nonorigin;
         o.pending = false; ++acquitted;
         margin_s += double(o.d - nowUs()) / SEC;
+        life_max_s = std::max(life_max_s, double(nowUs() - o.t) / SEC);
     }
     void check(long id);
     bool isDebtor(long id, const std::string& who) const {
@@ -645,6 +651,11 @@ void Robot::onNeed(long id, const std::string& req) {
         if (h.spec_target.empty()) h.spec_target = req;
         return;
     }
+    if (G.P.regime == Regime::Bail) {               // le gestionnaire choisira le suivant à la remise
+        if (std::find(h.requesters.begin(), h.requesters.end(), req) == h.requesters.end())
+            h.requesters.push_back(req);
+        return;
+    }
     if (G.P.regime != Regime::Need && G.P.regime != Regime::Avis) return;
     if (std::find(h.requesters.begin(), h.requesters.end(), req) == h.requesters.end())
         h.requesters.push_back(req);
@@ -755,7 +766,7 @@ public:
             if (!K.open)
                 for (int n : neighbours(cur_.k))
                     if (G.env[n].open && !G.mon->isDebtor(G.env[n].oblig, r_->name_)) blocked_deg_ = true;
-            if ((G.P.regime == Regime::Need || G.P.regime == Regime::Spec) && !need_sent_ &&
+            if ((G.P.regime == Regime::Need || G.P.regime == Regime::Spec || G.P.regime == Regime::Bail) && !need_sent_ &&
                 !K.user.empty() && K.user != r_->name_) {
                 sendXp(r_, r_->name_, "registre", "need " + std::to_string(cur_.k) + " " + r_->name_);
                 need_sent_ = true;
@@ -812,7 +823,7 @@ private:
         G.wait_s += double(t - wait_start_) / SEC;
         G.waiters.erase(std::remove(G.waiters.begin(), G.waiters.end(), this), G.waiters.end());
         r_->waiting = false;
-        if (G.P.regime == Regime::Need || G.P.regime == Regime::Spec)
+        if (G.P.regime == Regime::Need || G.P.regime == Regime::Spec || G.P.regime == Regime::Bail)
             if (need_sent_) sendXp(r_, r_->name_, "registre", "unneed " + std::to_string(cur_.k) + " " + r_->name_);
         Drawer& K = G.env[cur_.k];
         my_oblig_ = -1;
@@ -866,6 +877,7 @@ private:
                 G.mon->undo(id, me);
                 r_->sendReg("done " + std::to_string(id));
                 auto it = r_->held.find(id);
+                if (it != r_->held.end() && nowUs() > it->second.d) ++G.lease_late;
                 if (it != r_->held.end()) {
                     if (it->second.offer) it->second.offer->cancel();
                     r_->held.erase(it);
@@ -898,6 +910,24 @@ private:
         case Regime::Strict: skip = false; break;
         case Regime::Global: skip = true; break;
         case Regime::Spec:   skip = !h.spec_target.empty(); handover = h.spec_target; break;
+        case Regime::Bail: {
+            // Bail renouvelé : à la libération, le gestionnaire réattribue le tiroir
+            // ouvert, et la charge de le refermer, au premier demandeur encore en
+            // attente, avec un bail neuf de durée δ. Ni acceptation, ni preuve de
+            // budget (H3), ni règle de démarrage au plus tard.
+            for (auto& rq : h.requesters) {
+                auto pt = G.robot_ptr.find(rq);
+                if (pt == G.robot_ptr.end() || !pt->second->waiting || pt->second->cur_k != h.k) continue;
+                const us t = nowUs();
+                G.mon->transfer(id, rq, t);
+                Held nh; nh.k = h.k; nh.d = t + us(G.P.delta_s * SEC);
+                pt->second->held[id] = nh;
+                r_->sendReg("accept " + std::to_string(id) + " " + rq + " " + std::to_string(t));
+                skip = true; handover = rq;
+                break;
+            }
+            break;
+        }
         default:
             switch (G.P.guard) {
             case Guard::Full:       skip = h.discharged; break;
@@ -1143,7 +1173,7 @@ static void header() {
     std::cout << "seed,regime,guard,modules,tiroirs,robots,think_s,delta_s,loss,"
                  "tasks_arrived,tasks_done,opens,closes,obligations,transfers,truncations,"
                  "redundant,ruptures,imputed_ok,illegit,a1_fail,degraded_s,wait_s,"
-                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock,defect,ruptures_defector,defector_skips,reliable,origin_ok,calib,fault_rate_h,fault_dur_s,faults,ruptures_faulty,intrus,intrusions,ruptures_intruded,ruptures_chain_faulty,dpan_s\n";
+                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock,defect,ruptures_defector,defector_skips,reliable,origin_ok,calib,fault_rate_h,fault_dur_s,faults,ruptures_faulty,intrus,intrusions,ruptures_intruded,ruptures_chain_faulty,dpan_s,life_max_s,lease_late\n";
 }
 
 int main(int argc, char** argv) {
@@ -1156,7 +1186,8 @@ int main(int argc, char** argv) {
         const std::string v = argv[++i];
         if      (a == "--seed")     P.seed = std::stoull(v);
         else if (a == "--regime")   P.regime = v == "strict" ? Regime::Strict : v == "need" ? Regime::Need :
-                                               v == "avis" ? Regime::Avis : v == "spec" ? Regime::Spec : Regime::Global;
+                                               v == "avis" ? Regime::Avis : v == "spec" ? Regime::Spec :
+                                               v == "bail" ? Regime::Bail : Regime::Global;
         else if (a == "--guard")    P.guard = v == "full" ? Guard::Full : v == "optimistic" ? Guard::Optimistic : Guard::Lazy;
         else if (a == "--modules")  P.modules = std::stoi(v);
         else if (a == "--tiroirs")  P.tiroirs = std::stoi(v);
@@ -1189,6 +1220,7 @@ int main(int argc, char** argv) {
     if (P.scale != 1) P.fault_rate_h /= P.scale;
     const int nT = P.modules * P.tiroirs;
     if (nT > MAX_T || P.robots > MAX_R) { std::cerr << "trop de tiroirs ou de robots\n"; return 1; }
+    if (G.real && P.regime == Regime::Bail) { std::cerr << "bail : simulation seulement\n"; return 1; }
     if (G.real && P.intrus > 0) { std::cerr << "intrusions : simulation seulement\n"; return 1; }
     void* mem = mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) { std::perror("mmap"); return 1; }
@@ -1249,7 +1281,7 @@ int main(int argc, char** argv) {
     const int nd = int(std::lround(P.defect * P.robots));
     for (int i = 0; i < nd && i < P.robots; ++i) robots[i]->defector = true;
     G.intrus_rng.emplace(random::Rng::derive(P.seed, "intrus"));
-    for (auto& r : robots) G.robots[r->name_] = r.get();
+    for (auto& r : robots) { G.robots[r->name_] = r.get(); G.robot_ptr[r->name_] = r.get(); }
     for (auto& r : robots) sim.add(*r);
     sim.run();
     if (std::getenv("XP_DEBUG")) {
@@ -1271,6 +1303,8 @@ int main(int argc, char** argv) {
     const bool deadlock = stuck > 0 && nowUs() < time::toMicros(o.horizon) - us(P.delta_s * SEC);
     const auto st = sim.simTransport().stats();
     const double end_s = double(nowUs()) / SEC;
+    double life_end = mon.life_max_s;              // obligations encore pendantes à la fin
+    for (auto& ob : mon.obs) if (ob.pending) life_end = std::max(life_end, double(nowUs() - ob.t) / SEC);
     std::cout << P.seed << ',' << name(P.regime) << ',' << name(P.guard) << ',' << P.modules << ','
               << P.tiroirs << ',' << P.robots << ',' << P.think_s << ',' << P.delta_s << ',' << P.loss << ','
               << G.tasks_arrived << ',' << G.tasks_done << ',' << G.opens << ',' << G.closes << ','
@@ -1280,6 +1314,6 @@ int main(int argc, char** argv) {
               << (end_s > 0 ? mon.e_integral / end_s : 0) << ','
               << (mon.acquitted ? mon.margin_s / mon.acquitted : 0) << ','
               << st.sent << ',' << st.dropped << ',' << end_s << ',' << stuck << ',' << deadlock << ',' << P.defect << ',' << mon.ruptures_defector << ',' << G.defector_skips << ',' << P.reliable << ',' << mon.origin_ok << ',' << (P.calib.empty() ? 0 : 1) << ',' << P.fault_rate_h << ',' << P.fault_dur_s << ',' << G.faults
-              << ',' << mon.ruptures_faulty << ',' << P.intrus << ',' << G.intrusions << ',' << mon.ruptures_intruded << ',' << mon.ruptures_chain_faulty << ',' << P.dpan_s << '\n';
+              << ',' << mon.ruptures_faulty << ',' << P.intrus << ',' << G.intrusions << ',' << mon.ruptures_intruded << ',' << mon.ruptures_chain_faulty << ',' << P.dpan_s << ',' << life_end << ',' << G.lease_late << '\n';
     return 0;
 }

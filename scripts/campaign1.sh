@@ -63,3 +63,11 @@ if [[ ${#EXTRA[@]} -eq 0 ]]; then
   { head -1 "$OUT"/x5_m2.csv; for m in 2 4 6 8; do tail -n +2 "$OUT"/x5_m$m.csv; done; } > "$OUT"/x5_distrib.csv
   rm "$OUT"/x5_m?.csv
 fi
+
+# X8 — référence à bail renouvelé contre transfert d'obligation (scénario pessimiste seulement)
+if [[ ${#EXTRA[@]} -eq 0 ]]; then
+  a=(); for n in 3 6 10 15 20 30; do for r in strict need bail; do a+=(-- --regime $r --robots $n); done; done
+  scripts/sweep.sh "$OUT"/x8_bail_charge.csv 100 --modules 5 --think 30 "${a[@]}"
+  a=(); for d in 20 30 45 60 120; do for r in strict need bail; do a+=(-- --regime $r --delta $d); done; done
+  scripts/sweep.sh "$OUT"/x8_bail_echeance.csv 100 --modules 5 --robots 10 --think 30 "${a[@]}"
+fi
