@@ -89,7 +89,7 @@ struct Params {
     double intrus = 0;                 // probabilité d'intrusion à la remise (X4, H6)
     double intrus_dur_s = 30;          // durée d'occupation par l'intrus
     bool reliable = false;             // mises à jour du registre acquittées et réémises (X6)
-    bool resolve = false;              // règle de résolution : pas de nouvelle offre après une
+    bool resolve = true;               // règle de résolution : pas de nouvelle offre après une
                                        // offre close sans refus explicite (X9)
     double retx_ms = 200;              // délai de réémission
     double scale = 1;                  // facteur appliqué aux durées physiques (mode réel)

@@ -59,6 +59,7 @@ struct Params {
     double patience_s = 60;                  // un ouvrier abandonne au-delà
     double delta_s = 90, dpan_s = 5;
     double loss = 0, lambda_ms = 500;
+    bool resolve = true;               // règle de résolution des offres (proposition du jeton)
     double delay_lo_ms = 5, delay_hi_ms = 50, plan_lo_ms = 10, plan_hi_ms = 100;
 };
 
@@ -107,6 +108,10 @@ struct Monitor {
         obs[id].pending = false; obs[id].t_acq = nowUs();
     }
     bool isDebtor(long id, const std::string& who) const { return obs[id].pending && obs[id].deb == who; }
+    long precond_viol = 0, accept_void = 0;
+    void checkAccept(long id, const std::string& from) {
+        if (!obs[id].pending) ++accept_void; else if (obs[id].deb != from) ++precond_viol;
+    }
 };
 
 // ── Planification (S-Planner, avec cache) ──────────────────────────────────
@@ -215,16 +220,19 @@ void Registre::setup() { addBehaviour(new RegBhv(this)); }
 
 class Robot;
 struct Held { int k; int slot; us d; us ta = 0; bool discharged = false; bool offered = false;
-              class Offer* offer = nullptr; std::deque<std::string> req; bool avis_sent = false; };
+              class Offer* offer = nullptr; std::deque<std::string> req; bool avis_sent = false;
+              bool no_more_offers = false; };
 
 class Offer : public ProposeInitiator {
 public:
     Offer(Robot* r, long id, const std::string& to, const std::string& c, int tmo);
     void handleAccept(const ACLMessage&) override;
+    void handleReject(const ACLMessage&) override { refused_ = true; }
     void onEnd() override;
     long id;
 private:
     Robot* r_;
+    bool refused_ = false;
 };
 
 class Offers : public ProposeResponder {
@@ -267,7 +275,7 @@ public:
     void tryPropose(long id) {
         auto it = held.find(id); if (it == held.end()) return;
         Held& h = it->second;
-        if (h.discharged || h.offer || h.req.empty()) return;
+        if (h.discharged || h.offer || h.no_more_offers || h.req.empty()) return;
         const us t = nowUs();
         if (t >= h.ta || h.ta + us(G.P.c_restore * SEC) + us(G.P.dpan_s * SEC) >= h.d) return;
         const std::string w = h.req.front(); h.req.pop_front();
@@ -296,6 +304,8 @@ void Offer::handleAccept(const ACLMessage&) {
 void Offer::onEnd() {
     auto it = r_->held.find(id); if (it == r_->held.end()) return;
     if (it->second.offer == this) it->second.offer = nullptr;
+    // Règle de résolution : une offre close sans refus explicite a pu être acceptée.
+    if (G.P.resolve && !it->second.discharged && !refused_) { it->second.no_more_offers = true; return; }
     if (!it->second.discharged) r_->tryPropose(id);
 }
 
@@ -307,7 +317,8 @@ ProposeResponder::Decision Offers::evaluateProposal(const ACLMessage& p) {
     ++r->deciding;
     // Plan d'acquittement (H3) : déposer une boîte dans l'emplacement libéré.
     struct Decider : Behaviour {
-        Decider(Robot* r, std::string c, long id, int k, us d) : Behaviour(r), r_(r), conv(std::move(c)), id(id), k(k), d(d) {}
+        Decider(Robot* r, std::string c, long id, int k, us d, std::string from)
+            : Behaviour(r), r_(r), conv(std::move(c)), id(id), k(k), d(d), from(std::move(from)) {}
         void action() override {
             if (!res) {
                 AsyncOptions o;
@@ -327,6 +338,7 @@ ProposeResponder::Decision Offers::evaluateProposal(const ACLMessage& p) {
                             t + us(G.P.dpan_s * SEC) + wcet <= d;
             if (!ok) { r_->offers->respond(conv, false); r_->task_bhv->restart(); return; }
             if (!r_->offers->respond(conv, true)) { r_->task_bhv->restart(); return; }
+            G.mon->checkAccept(id, from);
             G.mon->transfer(id, r_->name_);
             --r_->to_place;
             r_->accepted.push_back(id);
@@ -334,10 +346,10 @@ ProposeResponder::Decision Offers::evaluateProposal(const ACLMessage& p) {
             r_->task_bhv->restart();
         }
         bool done() override { return fin; }
-        Robot* r_; std::string conv; long id; int k; us d;
+        Robot* r_; std::string conv; long id; int k; us d; std::string from;
         std::shared_ptr<AsyncResult<us>> res; bool fin = false;
     };
-    r->addBehaviour(new Decider(r, p.getConversationId(), id, k, d));
+    r->addBehaviour(new Decider(r, p.getConversationId(), id, k, d, p.getSender().name));
     return Decision::Defer;
 }
 
@@ -581,7 +593,7 @@ int main(int argc, char** argv) {
             std::cout << "seed,regime,stations,capacity,magasiniers,ouvriers,loss,tasks_m,tasks_m_done,tasks_o,"
                          "tasks_o_done,tasks_o_gaveup,boxes_o,boxes_o_done,takes,restores,puts,obligations,"
                          "transfers,truncations,partial,ruptures,redundant,illegit,a1_fail,msgs_sent,"
-                         "ob_life_max_s,phi_max_s,phi_mean_s\n";
+                         "ob_life_max_s,phi_max_s,phi_mean_s,precond_viol,accept_void,resolve\n";
             return 0;
         }
         const std::string v = argv[++i];
@@ -594,6 +606,7 @@ int main(int argc, char** argv) {
         else if (a == "--think-m") P.think_m = std::stod(v);
         else if (a == "--think-o") P.think_o = std::stod(v);
         else if (a == "--loss") P.loss = std::stod(v);
+        else if (a == "--resolve") P.resolve = std::stoi(v) != 0;
         else { std::cerr << "option inconnue " << a << "\n"; return 1; }
     }
     Logger::getInstance().setLogLevel(LogLevel::WARNING);
@@ -652,6 +665,7 @@ int main(int argc, char** argv) {
               << G.takes << ',' << G.restores << ',' << G.puts << ',' << mon.obs.size() << ',' << mon.transfers << ','
               << G.truncations << ',' << G.partial << ',' << mon.ruptures << ',' << mon.redundant << ','
               << G.illegit << ',' << G.a1_fail << ',' << ts.sent << ',' << ob_life_max << ',' << phi_max << ','
-              << (phi_n ? phi_sum / phi_n : 0) << '\n';
+              << (phi_n ? phi_sum / phi_n : 0) << ',' << mon.precond_viol << ',' << mon.accept_void << ','
+              << P.resolve << '\n';
     return 0;
 }

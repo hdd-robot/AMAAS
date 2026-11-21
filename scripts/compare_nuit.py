@@ -5,8 +5,9 @@ La comparaison porte sur les colonnes communes aux deux fichiers (les anciens
 fichiers peuvent en avoir moins) ; une différence est attribuée aux colonnes
 dont le retrait rend les deux fichiers identiques.
 """
-import csv, glob, os
-for new_dir, old_dir in [('results/nuit/pessimiste', 'results'), ('results/nuit/calibre', 'results/calibre')]:
+import csv, glob, os, sys
+base = sys.argv[1] if len(sys.argv) > 1 else 'results/nuit'
+for new_dir, old_dir in [(base + '/pessimiste', 'results'), (base + '/calibre', 'results/calibre')]:
     for f in sorted(glob.glob(new_dir + '/*.csv')):
         old = os.path.join(old_dir, os.path.basename(f))
         if not os.path.exists(old):
