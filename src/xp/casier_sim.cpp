@@ -63,7 +63,8 @@ static constexpr us MS  = 1'000;
 
 // ── Paramètres ──────────────────────────────────────────────────────────────
 
-enum class Regime { Strict, Need, Avis, Spec, Global, Bail };
+enum class Regime { Strict, Need, Avis, Spec, Global, Bail, BailFixe, BailCtrl };
+static bool isBail(Regime r) { return r == Regime::Bail || r == Regime::BailFixe || r == Regime::BailCtrl; }
 enum class Guard  { Full, Optimistic, Lazy };
 
 struct Params {
@@ -96,6 +97,7 @@ struct Params {
 static const char* name(Regime r) {
     switch (r) { case Regime::Strict: return "strict"; case Regime::Need: return "need";
     case Regime::Avis: return "avis"; case Regime::Spec: return "spec"; case Regime::Bail: return "bail";
+    case Regime::BailFixe: return "bail-fixe"; case Regime::BailCtrl: return "bail-ctrl";
     default: return "global"; }
 }
 static const char* name(Guard g) {
@@ -651,7 +653,7 @@ void Robot::onNeed(long id, const std::string& req) {
         if (h.spec_target.empty()) h.spec_target = req;
         return;
     }
-    if (G.P.regime == Regime::Bail) {               // le gestionnaire choisira le suivant à la remise
+    if (isBail(G.P.regime)) {                       // le gestionnaire choisira le suivant à la remise
         if (std::find(h.requesters.begin(), h.requesters.end(), req) == h.requesters.end())
             h.requesters.push_back(req);
         return;
@@ -766,7 +768,7 @@ public:
             if (!K.open)
                 for (int n : neighbours(cur_.k))
                     if (G.env[n].open && !G.mon->isDebtor(G.env[n].oblig, r_->name_)) blocked_deg_ = true;
-            if ((G.P.regime == Regime::Need || G.P.regime == Regime::Spec || G.P.regime == Regime::Bail) && !need_sent_ &&
+            if ((G.P.regime == Regime::Need || G.P.regime == Regime::Spec || isBail(G.P.regime)) && !need_sent_ &&
                 !K.user.empty() && K.user != r_->name_) {
                 sendXp(r_, r_->name_, "registre", "need " + std::to_string(cur_.k) + " " + r_->name_);
                 need_sent_ = true;
@@ -823,7 +825,7 @@ private:
         G.wait_s += double(t - wait_start_) / SEC;
         G.waiters.erase(std::remove(G.waiters.begin(), G.waiters.end(), this), G.waiters.end());
         r_->waiting = false;
-        if (G.P.regime == Regime::Need || G.P.regime == Regime::Spec || G.P.regime == Regime::Bail)
+        if (G.P.regime == Regime::Need || G.P.regime == Regime::Spec || isBail(G.P.regime))
             if (need_sent_) sendXp(r_, r_->name_, "registre", "unneed " + std::to_string(cur_.k) + " " + r_->name_);
         Drawer& K = G.env[cur_.k];
         my_oblig_ = -1;
@@ -910,17 +912,25 @@ private:
         case Regime::Strict: skip = false; break;
         case Regime::Global: skip = true; break;
         case Regime::Spec:   skip = !h.spec_target.empty(); handover = h.spec_target; break;
-        case Regime::Bail: {
-            // Bail renouvelé : à la libération, le gestionnaire réattribue le tiroir
-            // ouvert, et la charge de le refermer, au premier demandeur encore en
-            // attente, avec un bail neuf de durée δ. Ni acceptation, ni preuve de
-            // budget (H3), ni règle de démarrage au plus tard.
+        case Regime::Bail: case Regime::BailFixe: case Regime::BailCtrl: {
+            // Référence à bail : à la libération, le gestionnaire réattribue le
+            // tiroir ouvert, et la charge de le refermer, au premier demandeur
+            // encore en attente. Trois variantes :
+            //   bail       bail neuf de durée δ à chaque remise (renouvellement) ;
+            //   bail-fixe  échéance absolue d'origine conservée, sans contrôle ;
+            //   bail-ctrl  échéance conservée, et remise refusée si le successeur
+            //              ne peut pas finir avant elle (contrôle d'admission
+            //              central : le gestionnaire connaît la durée de sa tâche).
+            // Dans aucune, ni acceptation ni planification par le successeur.
+            const us t = nowUs();
+            const us cclose = us(G.P.c_close * SEC), dpan = us(G.P.dpan_s * SEC);
             for (auto& rq : h.requesters) {
                 auto pt = G.robot_ptr.find(rq);
                 if (pt == G.robot_ptr.end() || !pt->second->waiting || pt->second->cur_k != h.k) continue;
-                const us t = nowUs();
+                if (G.P.regime == Regime::BailCtrl && t + pt->second->cur_w + cclose + dpan > h.d) continue;
                 G.mon->transfer(id, rq, t);
-                Held nh; nh.k = h.k; nh.d = t + us(G.P.delta_s * SEC);
+                Held nh; nh.k = h.k;
+                nh.d = G.P.regime == Regime::Bail ? t + us(G.P.delta_s * SEC) : h.d;
                 pt->second->held[id] = nh;
                 r_->sendReg("accept " + std::to_string(id) + " " + rq + " " + std::to_string(t));
                 skip = true; handover = rq;
@@ -1187,7 +1197,8 @@ int main(int argc, char** argv) {
         if      (a == "--seed")     P.seed = std::stoull(v);
         else if (a == "--regime")   P.regime = v == "strict" ? Regime::Strict : v == "need" ? Regime::Need :
                                                v == "avis" ? Regime::Avis : v == "spec" ? Regime::Spec :
-                                               v == "bail" ? Regime::Bail : Regime::Global;
+                                               v == "bail" ? Regime::Bail : v == "bail-fixe" ? Regime::BailFixe :
+                                               v == "bail-ctrl" ? Regime::BailCtrl : Regime::Global;
         else if (a == "--guard")    P.guard = v == "full" ? Guard::Full : v == "optimistic" ? Guard::Optimistic : Guard::Lazy;
         else if (a == "--modules")  P.modules = std::stoi(v);
         else if (a == "--tiroirs")  P.tiroirs = std::stoi(v);
@@ -1220,7 +1231,7 @@ int main(int argc, char** argv) {
     if (P.scale != 1) P.fault_rate_h /= P.scale;
     const int nT = P.modules * P.tiroirs;
     if (nT > MAX_T || P.robots > MAX_R) { std::cerr << "trop de tiroirs ou de robots\n"; return 1; }
-    if (G.real && P.regime == Regime::Bail) { std::cerr << "bail : simulation seulement\n"; return 1; }
+    if (G.real && isBail(P.regime)) { std::cerr << "bail : simulation seulement\n"; return 1; }
     if (G.real && P.intrus > 0) { std::cerr << "intrusions : simulation seulement\n"; return 1; }
     void* mem = mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) { std::perror("mmap"); return 1; }

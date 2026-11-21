@@ -66,8 +66,8 @@ fi
 
 # X8 — référence à bail renouvelé contre transfert d'obligation (scénario pessimiste seulement)
 if [[ ${#EXTRA[@]} -eq 0 ]]; then
-  a=(); for n in 3 6 10 15 20 30; do for r in strict need bail; do a+=(-- --regime $r --robots $n); done; done
+  a=(); for n in 3 6 10 15 20 30; do for r in strict need bail bail-fixe bail-ctrl; do a+=(-- --regime $r --robots $n); done; done
   scripts/sweep.sh "$OUT"/x8_bail_charge.csv 100 --modules 5 --think 30 "${a[@]}"
-  a=(); for d in 20 30 45 60 120; do for r in strict need bail; do a+=(-- --regime $r --delta $d); done; done
+  a=(); for d in 20 30 45 60 120; do for r in strict need bail bail-fixe bail-ctrl; do a+=(-- --regime $r --delta $d); done; done
   scripts/sweep.sh "$OUT"/x8_bail_echeance.csv 100 --modules 5 --robots 10 --think 30 "${a[@]}"
 fi

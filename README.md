@@ -47,7 +47,7 @@ d'un régime à l'autre : les mesures sont appariées.
 ./build/casier_sim --seed 1 --regime need --modules 5 --tiroirs 3 --robots 10 --think 30
 ```
 
-Options principales : `--regime strict|need|avis|spec|global|bail`,
+Options principales : `--regime strict|need|avis|spec|global|bail|bail-fixe|bail-ctrl`,
 `--guard full|optimistic|lazy` (X7), `--modules`, `--tiroirs`, `--robots`,
 `--think` (s entre tâches d'un robot), `--delta` (échéance, s), `--dpan` (s),
 `--loss` (X2, X6), `--lambda` (ms, avis), `--defect`, `--fault-rate`,
@@ -130,7 +130,7 @@ results/        résultats bruts (non versionnés, sauf results/calib/)
 | X5 | QR5 | proportion de magasiniers (`BIN=distrib_sim`) | B supérieur au strict |
 | X6 | QR3 | registre absent, simple ou fiable ; pertes | le tiers identifie le débiteur avec un registre fiable |
 | X7 | QR2 | garde complète, optimiste ou paresseuse | R = 0 seulement avec la garde complète |
-| X8 | QR4, QR5 | bail renouvelé (`--regime bail`) contre transfert ; charge, échéance | W comparable, aucun bail dépassé, mais R > 0 au regard de l'échéance initiale |
+| X8 | QR4, QR5 | bail renouvelé, fixe ou contrôlé (`bail`, `bail-fixe`, `bail-ctrl`) contre transfert ; charge, échéance | sans contrôle d'admission, R > 0 au regard de l'échéance initiale ; avec, R = 0 |
 
 Protocole : 100 graines par configuration, moyenne et IC à 95 %, mêmes
 graines pour tous les régimes ; toute exécution simulée est rejouable à
