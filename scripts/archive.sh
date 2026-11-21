@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:-relaxation-experiments.tar.gz}"
-tar --exclude='results/nuit' --exclude='results/reel/campagne' --exclude='build' \
-    -czf "$out" CMakeLists.txt README.md configs domains src scripts results
+# Résultats : la campagne v3 citée dans l'article et le calibrage dont dépend
+# le scénario calibré.
+tar --exclude='build' \
+    -czf "$out" CMakeLists.txt README.md domains src scripts results/v3 results/calib
 echo "$(du -h "$out" | cut -f1) → $out"
