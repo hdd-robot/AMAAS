@@ -89,6 +89,8 @@ struct Params {
     double intrus = 0;                 // probabilité d'intrusion à la remise (X4, H6)
     double intrus_dur_s = 30;          // durée d'occupation par l'intrus
     bool reliable = false;             // mises à jour du registre acquittées et réémises (X6)
+    bool resolve = false;              // règle de résolution : pas de nouvelle offre après une
+                                       // offre close sans refus explicite (X9)
     double retx_ms = 200;              // délai de réémission
     double scale = 1;                  // facteur appliqué aux durées physiques (mode réel)
     double poll_ms = 20;               // période de perception de l'environnement (mode réel)
@@ -311,6 +313,16 @@ struct Monitor {
          ruptures_faulty = 0, ruptures_intruded = 0, ruptures_chain_faulty = 0;
     double margin_s = 0; long acquitted = 0;
     double life_max_s = 0;             // plus longue durée entre création et acquittement (ou fin)
+    // Réalisation de l'atomicité normative : à chaque acceptation émise, la
+    // précondition de la définition du transfert est-elle vraie dans l'état de
+    // référence ? (obligation pendante, proposant encore débiteur)
+    long precond_viol = 0, accept_void = 0;
+    void checkAccept(long id, const std::string& from) {
+        if (G.real) return;
+        const Ob& o = obs[id];
+        if (!o.pending) ++accept_void;           // déjà acquittée : acceptation sans effet
+        else if (o.deb != from) ++precond_viol;  // le proposant n'est plus débiteur
+    }
     // E : intégrale du nombre d'obligations portées par un autre que leur auteur
     double e_integral = 0; long nonorigin = 0; us e_last = 0;
 
@@ -514,11 +526,13 @@ class Offer : public ProposeInitiator {
 public:
     Offer(Robot* r, long id, const std::string& target, const std::string& content, int timeout_ms);
     void handleAccept(const ACLMessage& m) override;
+    void handleReject(const ACLMessage&) override { refused_ = true; }
     void onEnd() override;
     long id;
     std::string target;
 private:
     Robot* r_;
+    bool refused_ = false;
 };
 
 /** Réception des offres (côté entrant) : décision différée, après planification. */
@@ -539,6 +553,7 @@ struct Held {
     std::string successor;             // entrant ayant accepté
     std::deque<std::string> requesters;
     std::string spec_target;           // régime spéculatif
+    bool no_more_offers = false;       // règle de résolution : une offre est restée sans réponse
 };
 
 struct TaskSpec { us arrival; int k; us w; };
@@ -602,7 +617,7 @@ public:
     Behaviour* retx = nullptr;
     void onNeed(long id, const std::string& req);
     void onAvis(long id, int k, const std::string& deb);
-    void decide(const std::string& conv, long id, int k, us d, us ta, us wcet);
+    void decide(const std::string& conv, long id, int k, us d, us ta, us wcet, const std::string& from);
     std::string offerContent(long id) const {
         const Held& h = held.at(id);
         return std::to_string(id) + " " + std::to_string(h.k) + " " + std::to_string(h.d) + " " + std::to_string(h.ta);
@@ -626,6 +641,10 @@ void Offer::onEnd() {
     auto it = r_->held.find(id);
     if (it == r_->held.end()) return;
     if (it->second.offer == this) it->second.offer = nullptr;
+    // Règle de résolution : une offre close sans refus explicite (expiration,
+    // annulation) a pu être acceptée ; son émetteur ne sait plus s'il est
+    // débiteur et n'en ouvre plus d'autre. Il garde son plan strict.
+    if (G.P.resolve && !it->second.discharged && !refused_) { it->second.no_more_offers = true; return; }
     if (!it->second.discharged) r_->tryPropose(id);   // essayer le demandeur suivant
 }
 
@@ -633,7 +652,7 @@ void Robot::tryPropose(long id) {
     auto it = held.find(id);
     if (it == held.end()) return;
     Held& h = it->second;
-    if (h.discharged || h.offer || h.requesters.empty()) return;
+    if (h.discharged || h.offer || h.no_more_offers || h.requesters.empty()) return;
     const us t = nowUs();
     const us cclose = us(G.P.c_close * SEC), dpan = us(G.P.dpan_s * SEC);
     if (t >= h.ta) return;                                  // trop tard pour (A3)
@@ -679,8 +698,8 @@ ProposeResponder::Decision Offers::evaluateProposal(const ACLMessage& p) {
     r->deciding = true;
     // Planification de l'acquittement (H3), en temps simulé Δ_plan.
     struct Decider : public Behaviour {
-        Decider(Robot* r, std::string conv, long id, int k, us d, us ta)
-            : Behaviour(r), r_(r), conv_(std::move(conv)), id_(id), k_(k), d_(d), ta_(ta) {}
+        Decider(Robot* r, std::string conv, long id, int k, us d, us ta, std::string from)
+            : Behaviour(r), r_(r), conv_(std::move(conv)), id_(id), k_(k), d_(d), ta_(ta), from_(std::move(from)) {}
         void action() override {
             if (!res_) {
                 const int k = k_; const us w = r_->cur_w;
@@ -708,23 +727,24 @@ ProposeResponder::Decision Offers::evaluateProposal(const ACLMessage& p) {
             }
             if (!res_->ready()) { block(); return; }
             done_ = true;
-            r_->decide(conv_, id_, k_, d_, ta_, res_->get());
+            r_->decide(conv_, id_, k_, d_, ta_, res_->get(), from_);
         }
         bool done() override { return done_; }
-        Robot* r_; std::string conv_; long id_; int k_; us d_, ta_;
+        Robot* r_; std::string conv_; long id_; int k_; us d_, ta_; std::string from_;
         std::shared_ptr<AsyncResult<us>> res_; bool done_ = false;
     };
-    r->addBehaviour(new Decider(r, p.getConversationId(), id, k, d, ta));
+    r->addBehaviour(new Decider(r, p.getConversationId(), id, k, d, ta, p.getSender().name));
     return Decision::Defer;
 }
 
-void Robot::decide(const std::string& conv, long id, int k, us d, us ta, us wcet) {
+void Robot::decide(const std::string& conv, long id, int k, us d, us ta, us wcet, const std::string& from) {
     deciding = false;
     const us t = nowUs(), dpan = us(G.P.dpan_s * SEC);
     const bool ok = waiting && cur_k == k && wcet >= 0 && std::max(t, ta) + wcet + dpan <= d;
     if (!ok) { offers->respond(conv, false); return; }
     if (!offers->respond(conv, true)) return;           // offre annulée entre-temps
     // Effet normatif à l'émission de l'acceptation (atomique chez l'entrant).
+    G.mon->checkAccept(id, from);
     G.mon->transfer(id, name_, t);
     Held h; h.k = k; h.d = d; h.ta = std::max(t, ta) + cur_w;
     held[id] = h;
@@ -1183,7 +1203,7 @@ static void header() {
     std::cout << "seed,regime,guard,modules,tiroirs,robots,think_s,delta_s,loss,"
                  "tasks_arrived,tasks_done,opens,closes,obligations,transfers,truncations,"
                  "redundant,ruptures,imputed_ok,illegit,a1_fail,degraded_s,wait_s,"
-                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock,defect,ruptures_defector,defector_skips,reliable,origin_ok,calib,fault_rate_h,fault_dur_s,faults,ruptures_faulty,intrus,intrusions,ruptures_intruded,ruptures_chain_faulty,dpan_s,life_max_s,lease_late\n";
+                 "e_mean,margin_mean_s,msgs_sent,msgs_dropped,end_s,stuck,deadlock,defect,ruptures_defector,defector_skips,reliable,origin_ok,calib,fault_rate_h,fault_dur_s,faults,ruptures_faulty,intrus,intrusions,ruptures_intruded,ruptures_chain_faulty,dpan_s,life_max_s,lease_late,precond_viol,accept_void,resolve\n";
 }
 
 int main(int argc, char** argv) {
@@ -1216,6 +1236,7 @@ int main(int argc, char** argv) {
         else if (a == "--intrus")     P.intrus = std::stod(v);
         else if (a == "--intrus-dur") P.intrus_dur_s = std::stod(v);
         else if (a == "--reliable") P.reliable = std::stoi(v) != 0;
+        else if (a == "--resolve")  P.resolve = std::stoi(v) != 0;
         else if (a == "--scale")    P.scale = std::stod(v);
         else if (a == "--real")     { G.real = true; G.logdir = v; }
         else if (a == "--trace")    trace = v;
@@ -1325,6 +1346,6 @@ int main(int argc, char** argv) {
               << (end_s > 0 ? mon.e_integral / end_s : 0) << ','
               << (mon.acquitted ? mon.margin_s / mon.acquitted : 0) << ','
               << st.sent << ',' << st.dropped << ',' << end_s << ',' << stuck << ',' << deadlock << ',' << P.defect << ',' << mon.ruptures_defector << ',' << G.defector_skips << ',' << P.reliable << ',' << mon.origin_ok << ',' << (P.calib.empty() ? 0 : 1) << ',' << P.fault_rate_h << ',' << P.fault_dur_s << ',' << G.faults
-              << ',' << mon.ruptures_faulty << ',' << P.intrus << ',' << G.intrusions << ',' << mon.ruptures_intruded << ',' << mon.ruptures_chain_faulty << ',' << P.dpan_s << ',' << life_end << ',' << G.lease_late << '\n';
+              << ',' << mon.ruptures_faulty << ',' << P.intrus << ',' << G.intrusions << ',' << mon.ruptures_intruded << ',' << mon.ruptures_chain_faulty << ',' << P.dpan_s << ',' << life_end << ',' << G.lease_late << ',' << mon.precond_viol << ',' << mon.accept_void << ',' << P.resolve << '\n';
     return 0;
 }

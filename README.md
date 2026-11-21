@@ -52,7 +52,7 @@ Options principales : `--regime strict|need|avis|spec|global|bail|bail-fixe|bail
 `--think` (s entre tâches d'un robot), `--delta` (échéance, s), `--dpan` (s),
 `--loss` (X2, X6), `--lambda` (ms, avis), `--defect`, `--fault-rate`,
 `--fault-dur`, `--intrus`, `--intrus-dur` (X4), `--reliable` (X6),
-`--calib <préfixe>` (scénario calibré), `--scale` et `--real <dossier>`
+`--calib <préfixe>` (scénario calibré), `--resolve 1` (règle de résolution des offres, X9), `--scale` et `--real <dossier>`
 (mode réel), `--trace fichier.jsonl`.
 
 ### Distributeur (`distrib_sim`)
@@ -61,6 +61,7 @@ Stations de C emplacements ; des magasiniers sortent des boîtes et
 restaurent, des ouvriers déposent des boîtes en reprenant les obligations.
 Options : `--regime strict|need|avis`, `--magasiniers`, `--ouvriers`,
 `--stations`, `--capacity`, `--think-m`, `--think-o`, `--loss`.
+Colonnes ajoutées : `ob_life_max_s` (plus longue vie d'une obligation), `phi_max_s` et `phi_mean_s` (épisodes de dégradation continue d'une station).
 
 ## Campagnes
 
@@ -108,6 +109,7 @@ Colonnes principales produites par `casier_sim` :
 | `msgs_sent`, `msgs_dropped` | messages envoyés et perdus (C = messages par obligation) |
 | `life_max_s` | plus longue durée pendant laquelle une obligation reste pendante (X8) |
 | `lease_late` | fermetures après l'expiration du bail du porteur (X8) |
+| `precond_viol`, `accept_void` | acceptations dont le proposant n'est plus débiteur, ou portant sur une obligation déjà acquittée (X9) |
 
 ## Organisation
 
@@ -130,6 +132,7 @@ results/        résultats bruts (non versionnés, sauf results/calib/)
 | X5 | QR5 | proportion de magasiniers (`BIN=distrib_sim`) | B supérieur au strict |
 | X6 | QR3 | registre absent, simple ou fiable ; pertes | le tiers identifie le débiteur avec un registre fiable |
 | X7 | QR2 | garde complète, optimiste ou paresseuse | R = 0 seulement avec la garde complète |
+| X9 | QR4 | règle de résolution des offres ; pertes, charge | avec la règle, aucune acceptation dont le proposant n'est plus débiteur |
 | X8 | QR4, QR5 | bail renouvelé, fixe ou contrôlé (`bail`, `bail-fixe`, `bail-ctrl`) contre transfert ; charge, échéance | sans contrôle d'admission, R > 0 au regard de l'échéance initiale ; avec, R = 0 |
 
 Protocole : 100 graines par configuration, moyenne et IC à 95 %, mêmes

@@ -84,7 +84,7 @@ struct Ctx {
 static us nowUs() { return time::toMicros(G.sim->now()); }
 
 struct Monitor {
-    struct Ob { int k; std::string origin, deb; us t, d; bool pending = true; };
+    struct Ob { int k; std::string origin, deb; us t, d; bool pending = true; us t_acq = -1; };
     std::vector<Ob> obs;
     long transfers = 0, ruptures = 0, redundant = 0;
     long create(const std::string& who, int k) {
@@ -104,7 +104,7 @@ struct Monitor {
     void undo(long id, const std::string& by) {
         if (!obs[id].pending) return;
         if (by != obs[id].deb) ++redundant;
-        obs[id].pending = false;
+        obs[id].pending = false; obs[id].t_acq = nowUs();
     }
     bool isDebtor(long id, const std::string& who) const { return obs[id].pending && obs[id].deb == who; }
 };
@@ -580,7 +580,8 @@ int main(int argc, char** argv) {
         if (a == "--header") {
             std::cout << "seed,regime,stations,capacity,magasiniers,ouvriers,loss,tasks_m,tasks_m_done,tasks_o,"
                          "tasks_o_done,tasks_o_gaveup,boxes_o,boxes_o_done,takes,restores,puts,obligations,"
-                         "transfers,truncations,partial,ruptures,redundant,illegit,a1_fail,msgs_sent\n";
+                         "transfers,truncations,partial,ruptures,redundant,illegit,a1_fail,msgs_sent,"
+                         "ob_life_max_s,phi_max_s,phi_mean_s\n";
             return 0;
         }
         const std::string v = argv[++i];
@@ -622,11 +623,35 @@ int main(int argc, char** argv) {
                                      << " held " << a->held.size() << " acceptées " << a->accepted.size() << "\n";
     }
     const auto ts = sim.simTransport().stats();
+    // Dégradation continue de φ_k (« la station k est pleine ») : une station est
+    // dégradée tant qu'au moins une de ses obligations est pendante ; un épisode
+    // est l'union des intervalles [création, acquittement] qui se chevauchent.
+    const us t_end = nowUs();
+    double ob_life_max = 0, phi_max = 0, phi_sum = 0; long phi_n = 0;
+    {
+        std::map<int, std::vector<std::pair<us, us>>> iv;
+        for (auto& o : mon.obs) {
+            const us e = o.pending ? t_end : o.t_acq;
+            ob_life_max = std::max(ob_life_max, double(e - o.t) / SEC);
+            iv[o.k].push_back({o.t, e});
+        }
+        for (auto& [k, v] : iv) {
+            std::sort(v.begin(), v.end());
+            us a = v[0].first, b = v[0].second;
+            auto flush = [&] { const double l = double(b - a) / SEC; phi_max = std::max(phi_max, l); phi_sum += l; ++phi_n; };
+            for (std::size_t i = 1; i < v.size(); ++i) {
+                if (v[i].first <= b) b = std::max(b, v[i].second);
+                else { flush(); a = v[i].first; b = v[i].second; }
+            }
+            flush();
+        }
+    }
     std::cout << P.seed << ',' << name(P.regime) << ',' << P.stations << ',' << P.capacity << ',' << P.magasiniers << ','
               << P.ouvriers << ',' << P.loss << ',' << G.tasks_m << ',' << G.tasks_m_done << ',' << G.tasks_o << ','
               << G.tasks_o_done << ',' << G.tasks_o_gaveup << ',' << G.boxes_o << ',' << G.boxes_o_done << ','
               << G.takes << ',' << G.restores << ',' << G.puts << ',' << mon.obs.size() << ',' << mon.transfers << ','
               << G.truncations << ',' << G.partial << ',' << mon.ruptures << ',' << mon.redundant << ','
-              << G.illegit << ',' << G.a1_fail << ',' << ts.sent << '\n';
+              << G.illegit << ',' << G.a1_fail << ',' << ts.sent << ',' << ob_life_max << ',' << phi_max << ','
+              << (phi_n ? phi_sum / phi_n : 0) << '\n';
     return 0;
 }

@@ -71,3 +71,13 @@ if [[ ${#EXTRA[@]} -eq 0 ]]; then
   a=(); for d in 20 30 45 60 120; do for r in strict need bail bail-fixe bail-ctrl; do a+=(-- --regime $r --delta $d); done; done
   scripts/sweep.sh "$OUT"/x8_bail_echeance.csv 100 --modules 5 --robots 10 --think 30 "${a[@]}"
 fi
+
+# X9 — réalisation de l'atomicité : précondition vérifiée à chaque acceptation, sans et avec règle de résolution
+if [[ ${#EXTRA[@]} -eq 0 ]]; then
+  for res in 0 1; do
+    a=(); for l in 0 0.1 0.2 0.3 0.5; do for r in strict need avis; do a+=(-- --regime $r --loss $l --resolve $res); done; done
+    scripts/sweep.sh "$OUT"/x9_res${res}_pertes.csv 100 --modules 5 --robots 10 --think 30 "${a[@]}"
+    a=(); for n in 3 6 10 15 20 30; do for r in strict need avis; do a+=(-- --regime $r --robots $n --resolve $res); done; done
+    scripts/sweep.sh "$OUT"/x9_res${res}_charge.csv 100 --modules 5 --think 30 "${a[@]}"
+  done
+fi
