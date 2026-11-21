@@ -1,9 +1,11 @@
-# Expériences — libération d'obligations résiduelles
+# Expériences — retrait d'actions de restauration sous décharge épistémique
 
-Code des expériences de la section 8 de l'article (`../main.tex`).
-Les agents tournent sur **gAgent** (mode simulation, temps virtuel,
-graines) et planifient avec **S-Planner**, utilisé à travers
-`gAgent::gagent_splanner`.
+Code des expériences de la section 9 de l'article (`../main.tex`). Les
+agents tournent sur **gAgent** et planifient avec **S-Planner**, utilisé à
+travers `gAgent::gagent_splanner`. gAgent offre deux modes pour un même code
+d'agent : la **simulation** (un processus, temps virtuel, exécutions
+rejouables à partir de la graine) et le **mode réel** (un processus par
+agent, messages ZeroMQ).
 
 ## Dépendances
 
@@ -24,7 +26,16 @@ strict `ouvrir, acceder, fermer`. Il constate ensuite que `fermer` est
 retirable relativement au seul but propre, ce qui correspond au test
 (R1)–(R3). Il valide enfin le plan tronqué, ce qui correspond à (A1).
 
-## Simulateur du casier (`casier_sim`)
+## Programmes
+
+| Programme | Rôle |
+|---|---|
+| `casier_sim` | casier (X1–X4, X6, X7) ; simulation, ou mode réel avec `--real <dossier>` |
+| `distrib_sim` | distributeur (X5) |
+| `calibrage` | mesure de Δ_com et Δ_plan en mode réel (section 9.5) |
+| `smoke` | test de bout en bout de la chaîne de planification |
+
+### Casier (`casier_sim`)
 
 Il y a M modules de T tiroirs. Ouvrir un tiroir exige que ses voisins dans
 le même module soient fermés. N robots reçoivent des tâches selon un
@@ -36,20 +47,51 @@ d'un régime à l'autre : les mesures sont appariées.
 ./build/casier_sim --seed 1 --regime need --modules 5 --tiroirs 3 --robots 10 --think 30
 ```
 
-Options : `--regime strict|need|avis|spec|global`, `--guard full|optimistic|lazy` (X7),
-`--modules`, `--tiroirs`, `--robots`, `--think` (s entre tâches d'un robot),
-`--arrivals` (s), `--delta` (échéance, s), `--dpan` (s), `--loss` (X2),
-`--lambda` (ms, avis), `--trace fichier.jsonl`.
+Options principales : `--regime strict|need|avis|spec|global`,
+`--guard full|optimistic|lazy` (X7), `--modules`, `--tiroirs`, `--robots`,
+`--think` (s entre tâches d'un robot), `--delta` (échéance, s), `--dpan` (s),
+`--loss` (X2, X6), `--lambda` (ms, avis), `--defect`, `--fault-rate`,
+`--fault-dur`, `--intrus`, `--intrus-dur` (X4), `--reliable` (X6),
+`--calib <préfixe>` (scénario calibré), `--scale` et `--real <dossier>`
+(mode réel), `--trace fichier.jsonl`.
 
-Balayage et agrégation :
+### Distributeur (`distrib_sim`)
+
+Stations de C emplacements ; des magasiniers sortent des boîtes et
+restaurent, des ouvriers déposent des boîtes en reprenant les obligations.
+Options : `--regime strict|need|avis`, `--magasiniers`, `--ouvriers`,
+`--stations`, `--capacity`, `--think-m`, `--think-o`, `--loss`.
+
+## Campagnes
+
+```bash
+scripts/campaign1.sh                                   # scénario pessimiste → results/
+OUT=results/calibre scripts/campaign1.sh --calib results/calib/charge --lambda 20
+scripts/campaign_reel.sh                               # mode réel, 10 graines → results/reel/campagne
+scripts/nuit.sh                                        # tout, puis comparaison aux résultats existants
+```
+
+Balayage d'une configuration et agrégation :
 
 ```bash
 scripts/sweep.sh results/x1.csv 100 --modules 5 --robots 10 --think 30 \
     -- --regime strict -- --regime need -- --regime avis -- --regime spec -- --regime global
+BIN=distrib_sim scripts/sweep.sh results/x5.csv 100 --magasiniers 4 --ouvriers 6 \
+    -- --regime strict -- --regime need
 python3 scripts/aggregate.py results/x1.csv --by regime
 ```
 
-Colonnes produites :
+| Script | Rôle |
+|---|---|
+| `sweep.sh` | exécutions en parallèle sur les graines (`BIN` choisit le programme) |
+| `aggregate.py`, `table.py` | moyennes et IC à 95 %, W apparié au régime strict |
+| `figdata.py` | données des figures `../figures/data/` |
+| `calib_stats.py` | statistiques du calibrage |
+| `real_monitor.py` | reconstruction hors ligne de l'état normatif en mode réel |
+| `compare_nuit.py` | comparaison d'une campagne reproduite aux résultats existants |
+| `archive.sh` | archive de dépôt (code, scripts, résultats bruts) |
+
+Colonnes principales produites par `casier_sim` :
 
 | Colonne | Contenu |
 |---|---|
@@ -58,36 +100,35 @@ Colonnes produites :
 | `truncations` | actions d'acquittement retirées |
 | `redundant` | acquittements par un autre que le débiteur (U) |
 | `ruptures`, `imputed_ok` | violations de V2, et celles où le registre désigne le bon débiteur |
-| `illegit` | troncatures alors que l'agent est encore débiteur |
+| `origin_ok` | ruptures où l'auteur de la perturbation est le débiteur (tiers sans registre, X6) |
+| `illegit` | troncatures alors que l'agent est encore débiteur (I) |
 | `a1_fail` | plans tronqués invalides |
 | `degraded_s` | D |
-| `e_mean` | E |
-| `msgs_sent`, `msgs_dropped` | messages envoyés et perdus |
+| `e_mean`, `margin_mean_s` | E, L |
+| `msgs_sent`, `msgs_dropped` | messages envoyés et perdus (C = messages par obligation) |
 
 ## Organisation
 
 ```
 domains/        domaines PDDL (casier, distributeur)
-src/common/     moniteur (V1, V2, métriques), registre public, traces
-src/agents/     agents des cinq régimes (strict, need, avis, spéculatif, global)
-src/xp/         un programme par expérience
-configs/        paramètres de chaque configuration (annexe A2)
-scripts/        balayage des graines, agrégation, figures
-results/        traces JSONL et tableaux (non versionné)
+src/xp/         un programme par expérience (simulateurs, calibrage, smoke)
+scripts/        campagnes, agrégation, figures, moniteur du mode réel, archive
+results/        résultats bruts (non versionnés, sauf results/calib/)
 ```
 
-## Expériences prévues (section 8.7)
+## Expériences (section 9.7)
 
 | Exp. | QR | Paramètre varié | Prédiction |
 |---|---|---|---|
 | calibrage | — | mode réel : latences, temps de décision | fixe Δ_com, Δ_plan, λ |
-| X1 | QR5 | n_A, λ_A (casier) | W > 0, R = 0 ; le spéculatif a R > 0 |
+| X1 | QR5 | charge ρ ; échelle N à charge fixe | W > 0, R = 0 ; le spéculatif a R > 0 |
 | X2 | QR4, QR5 | pertes de 0 à 50 % | R = 0 ; U croît, W tend vers le strict |
-| X3 | QR5 | marge d − t − WCET | R = 0 ; moins de transferts |
-| X4 | QR4 | pannes au-delà de Δ_pan, violations de H6 | R > 0, chaque rupture imputée au bon débiteur |
-| X5 | QR5 | proportion de magasiniers (distributeur, `BIN=distrib_sim`) | B supérieur au strict |
-| X6 | QR3 | avec ou sans registre public | le tiers identifie le débiteur avec registre, pas sans |
+| X3 | QR5 | échéance δ | R = 0 tant que H0 tient ; moins de transferts |
+| X4 | QR4 | non-coopératifs, pannes au-delà de Δ_pan, intrusions | R > 0, chaque rupture imputée au débiteur |
+| X5 | QR5 | proportion de magasiniers (`BIN=distrib_sim`) | B supérieur au strict |
+| X6 | QR3 | registre absent, simple ou fiable ; pertes | le tiers identifie le débiteur avec un registre fiable |
 | X7 | QR2 | garde complète, optimiste ou paresseuse | R = 0 seulement avec la garde complète |
 
 Protocole : 100 graines par configuration, moyenne et IC à 95 %, mêmes
-graines pour tous les régimes ; toute exécution est rejouable à partir de sa graine.
+graines pour tous les régimes ; toute exécution simulée est rejouable à
+partir de sa graine.
