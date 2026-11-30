@@ -1,78 +1,86 @@
-# Expériences — retrait d'actions de restauration sous décharge épistémique
+*[Version française](README.fr.md)*
 
-Code des expériences de la section 9 de l'article (`../main.tex`). Les
-agents tournent sur **gAgent** et planifient avec **S-Planner**, utilisé à
-travers `gAgent::gagent_splanner`. gAgent offre deux modes pour un même code
-d'agent : la **simulation** (un processus, temps virtuel, exécutions
-rejouables à partir de la graine) et le **mode réel** (un processus par
-agent, messages ZeroMQ).
+# AMAAS — Dropping restoration actions under epistemic discharge
 
-## Dépendances
+Experiment code for the article *When May an Agent Drop a Restoration
+Action? Epistemic Discharge and Guarantees for Absent Third Parties*
+(Section 9). Agents run on **gAgent** and plan with **S-Planner**, through
+`gAgent::gagent_splanner`. gAgent offers two modes for the same agent code:
+**simulation** (one process, virtual time, runs replayable from their seed)
+and **real mode** (one process per agent, ZeroMQ messages).
 
-- gAgent 2.0 : le kit `dist/` du dépôt local
-  (`~/Nextcloud/lab/gAgent/dist`, modifiable avec `-DGAGENT_DIST=…`).
-- S-Planner : installé dans `/usr/local` (`find_package(S-Planner)`).
+## Dependencies
 
-## Compiler et vérifier
+- S-Planner 0.1 (<https://codeberg.org/hdd-robot/S-Planner>, revision
+  `f7946a2`), installed with `cmake --install` (`find_package(S-Planner)`).
+- gAgent 2.0 (<https://github.com/hdd-robot/gAgent>, revision `1372123`),
+  built with `-DGAGENT_WITH_SPLANNER=ON` then installed with
+  `cmake --install`, which produces the `dist/` kit; pass it with
+  `-DGAGENT_DIST=<gAgent>/dist`.
+- Python 3 for the aggregation scripts.
+
+## Build and check
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGAGENT_DIST=<gAgent>/dist
 cmake --build build -j
-./build/smoke        # plan strict, analyse causale, plan tronqué
+./build/smoke        # strict plan, causal analysis, truncated plan
 ```
 
-`smoke` vérifie toute la chaîne sur le casier. Il calcule d'abord le plan
-strict `ouvrir, acceder, fermer`. Il constate ensuite que `fermer` est
-retirable relativement au seul but propre, ce qui correspond au test
-(R1)–(R3). Il valide enfin le plan tronqué, ce qui correspond à (A1).
+`smoke` checks the whole chain on the locker domain. It first computes the
+strict plan `ouvrir, acceder, fermer` (open, access, close). It then finds
+that `fermer` is droppable with respect to the agent's own goal alone, which
+is the (R1)–(R3) test. Finally it validates the truncated plan, which is (A1).
 
-## Programmes
+## Programs
 
-| Programme | Rôle |
+| Program | Role |
 |---|---|
-| `casier_sim` | casier (X1–X4, X6–X8) ; simulation, ou mode réel avec `--real <dossier>` |
-| `distrib_sim` | distributeur (X5) |
-| `calibrage` | mesure de Δ_com et Δ_plan en mode réel (section 9.5) |
-| `smoke` | test de bout en bout de la chaîne de planification |
+| `casier_sim` | locker (X1–X4, X6–X8); simulation, or real mode with `--real <dir>` |
+| `distrib_sim` | dispenser (X5) |
+| `calibrage` | measures Δ_com and Δ_plan in real mode (Section 9.5) |
+| `smoke` | end-to-end test of the planning chain |
 
-### Casier (`casier_sim`)
+### Locker (`casier_sim`)
 
-Il y a M modules de T tiroirs. Ouvrir un tiroir exige que ses voisins dans
-le même module soient fermés. N robots reçoivent des tâches selon un
-processus de Poisson. Les tâches sont tirées de la graine, donc identiques
-d'un régime à l'autre : les mesures sont appariées.
+There are M modules of T drawers. Opening a drawer requires its neighbours
+in the same module to be closed. N robots receive tasks from a Poisson
+process. Tasks are drawn from the seed, hence identical across regimes:
+measurements are paired.
 
 ```bash
 ./build/casier_sim --header
 ./build/casier_sim --seed 1 --regime need --modules 5 --tiroirs 3 --robots 10 --think 30
 ```
 
-Options principales : `--regime strict|need|avis|spec|global|bail|bail-fixe|bail-ctrl`,
-`--guard full|optimistic|lazy` (X7), `--modules`, `--tiroirs`, `--robots`,
-`--think` (s entre tâches d'un robot), `--delta` (échéance, s), `--dpan` (s),
-`--loss` (X2, X6), `--lambda` (ms, avis), `--defect`, `--fault-rate`,
-`--fault-dur`, `--intrus`, `--intrus-dur` (X4), `--reliable` (X6),
-`--calib <préfixe>` (scénario calibré), `--resolve 1` (règle de résolution des offres, X9), `--scale` et `--real <dossier>`
-(mode réel), `--trace fichier.jsonl`.
+Main options: `--regime strict|need|avis|spec|global|bail|bail-fixe|bail-ctrl`,
+`--guard full|optimistic|lazy` (X7), `--modules`, `--tiroirs` (drawers),
+`--robots`, `--think` (s between a robot's tasks), `--delta` (deadline, s),
+`--dpan` (s), `--loss` (X2, X6), `--lambda` (ms, notice), `--defect`,
+`--fault-rate`, `--fault-dur`, `--intrus`, `--intrus-dur` (X4), `--reliable`
+(X6), `--calib <prefix>` (calibrated scenario), `--resolve 1` (offer
+resolution rule, X9), `--scale` and `--real <dir>` (real mode),
+`--trace file.jsonl`.
 
-### Distributeur (`distrib_sim`)
+### Dispenser (`distrib_sim`)
 
-Stations de C emplacements ; des magasiniers sortent des boîtes et
-restaurent, des ouvriers déposent des boîtes en reprenant les obligations.
-Options : `--regime strict|need|avis`, `--magasiniers`, `--ouvriers`,
-`--stations`, `--capacity`, `--think-m`, `--think-o`, `--loss`.
-Colonnes ajoutées : `ob_life_max_s` (plus longue vie d'une obligation), `phi_max_s` et `phi_mean_s` (épisodes de dégradation continue d'une station).
+Stations of C slots; storekeepers take boxes out and restore, workers drop
+boxes and take over obligations. Options: `--regime strict|need|avis`,
+`--magasiniers` (storekeepers), `--ouvriers` (workers), `--stations`,
+`--capacity`, `--think-m`, `--think-o`, `--loss`. Extra columns:
+`ob_life_max_s` (longest life of an obligation), `phi_max_s` and
+`phi_mean_s` (episodes of continuous degradation of a station).
 
-## Campagnes
+## Campaigns
 
 ```bash
-scripts/campaign1.sh                                   # scénario pessimiste → results/
+scripts/campaign1.sh                                   # pessimistic scenario → results/
 OUT=results/calibre scripts/campaign1.sh --calib results/calib/charge --lambda 20
-scripts/campaign_reel.sh                               # mode réel, 10 graines → results/reel/campagne
-scripts/nuit.sh                                        # tout, puis comparaison aux résultats existants
+scripts/campaign_reel.sh                               # real mode, 10 seeds → results/reel/campagne
+scripts/nuit.sh                                        # everything, then comparison with existing results
 ```
 
-Balayage d'une configuration et agrégation :
+Sweeping a configuration and aggregating:
 
 ```bash
 scripts/sweep.sh results/x1.csv 100 --modules 5 --robots 10 --think 30 \
@@ -82,59 +90,66 @@ BIN=distrib_sim scripts/sweep.sh results/x5.csv 100 --magasiniers 4 --ouvriers 6
 python3 scripts/aggregate.py results/x1.csv --by regime
 ```
 
-| Script | Rôle |
+| Script | Role |
 |---|---|
-| `sweep.sh` | exécutions en parallèle sur les graines (`BIN` choisit le programme) |
-| `aggregate.py`, `table.py` | moyennes et IC à 95 %, W apparié au régime strict |
-| `figdata.py` | données des figures `../figures/data/` |
-| `calib_stats.py` | statistiques du calibrage |
-| `real_monitor.py` | reconstruction hors ligne de l'état normatif en mode réel |
-| `compare_nuit.py` | comparaison d'une campagne reproduite aux résultats existants |
-| `archive.sh` | archive de dépôt (code, scripts, résultats bruts) |
+| `sweep.sh` | parallel runs over seeds (`BIN` selects the program) |
+| `aggregate.py`, `table.py` | means and 95 % CI, W paired with the strict regime |
+| `chiffres.py` | recomputes the figures quoted in the article from a campaign |
+| `figdata.py` | data for the article's figures |
+| `calib_stats.py` | calibration statistics |
+| `real_monitor.py` | offline reconstruction of the normative state in real mode |
+| `compare_nuit.py` | compares a reproduced campaign with existing results |
+| `archive.sh` | deposit archive (code, scripts, raw results) |
 
-Colonnes principales produites par `casier_sim` :
+Main columns produced by `casier_sim`:
 
-| Colonne | Contenu |
+| Column | Content |
 |---|---|
-| `opens`, `closes` | actions physiques |
-| `transfers` | acceptations |
-| `truncations` | actions d'acquittement retirées |
-| `redundant` | acquittements par un autre que le débiteur (U) |
-| `ruptures`, `imputed_ok` | violations de V2, et celles où le registre désigne le bon débiteur |
-| `origin_ok` | ruptures où l'auteur de la perturbation est le débiteur (tiers sans registre, X6) |
-| `illegit` | troncatures alors que l'agent est encore débiteur (I) |
-| `a1_fail` | plans tronqués invalides |
+| `opens`, `closes` | physical actions |
+| `transfers` | acceptances |
+| `truncations` | discharge actions dropped |
+| `redundant` | discharges by someone other than the debtor (U) |
+| `ruptures`, `imputed_ok` | violations of V2, and those where the registry names the right debtor |
+| `origin_ok` | ruptures whose disturber is the debtor (third party without registry, X6) |
+| `illegit` | truncations while the agent is still the debtor (I) |
+| `a1_fail` | invalid truncated plans |
 | `degraded_s` | D |
 | `e_mean`, `margin_mean_s` | E, L |
-| `msgs_sent`, `msgs_dropped` | messages envoyés et perdus (C = messages par obligation) |
-| `life_max_s` | plus longue durée pendant laquelle une obligation reste pendante (X8) |
-| `lease_late` | fermetures après l'expiration du bail du porteur (X8) |
-| `precond_viol`, `accept_void` | acceptations dont le proposant n'est plus débiteur, ou portant sur une obligation déjà acquittée (X9) |
+| `msgs_sent`, `msgs_dropped` | messages sent and lost (C = messages per obligation) |
+| `life_max_s` | longest time an obligation stays pending (X8) |
+| `lease_late` | closings after the holder's lease expired (X8) |
+| `precond_viol`, `accept_void` | acceptances whose proposer is no longer the debtor, or about an already discharged obligation (X9) |
 
-## Organisation
+## Layout
 
 ```
-domains/        domaines PDDL (casier, distributeur)
-src/xp/         un programme par expérience (simulateurs, calibrage, smoke)
-scripts/        campagnes, agrégation, figures, moniteur du mode réel, archive
-results/        résultats bruts (non versionnés, sauf results/calib/)
+domains/        PDDL domains (locker, dispenser)
+src/xp/         one program per experiment (simulators, calibration, smoke)
+scripts/        campaigns, aggregation, figures, real-mode monitor, archive
+results/        raw results (not versioned, except results/calib/)
 ```
 
-## Expériences (section 9.7)
+The raw results of the campaigns, the calibration measurements and the
+real-mode logs are archived on Zenodo (DOI given in the article).
 
-| Exp. | QR | Paramètre varié | Prédiction |
+## Experiments (Section 9.7)
+
+| Exp. | RQ | Varied parameter | Prediction |
 |---|---|---|---|
-| calibrage | — | mode réel : latences, temps de décision | fixe Δ_com, Δ_plan, λ |
-| X1 | QR5 | charge ρ ; échelle N à charge fixe | W > 0, R = 0 ; le spéculatif a R > 0 |
-| X2 | QR4, QR5 | pertes de 0 à 50 % | R = 0 ; U croît, W tend vers le strict |
-| X3 | QR5 | échéance δ | R = 0 tant que H0 tient ; moins de transferts |
-| X4 | QR4 | non-coopératifs, pannes au-delà de Δ_pan, intrusions | R > 0, chaque rupture imputée au débiteur |
-| X5 | QR5 | proportion de magasiniers (`BIN=distrib_sim`) | B supérieur au strict |
-| X6 | QR3 | registre absent, simple ou fiable ; pertes | le tiers identifie le débiteur avec un registre fiable |
-| X7 | QR2 | garde complète, optimiste ou paresseuse | R = 0 seulement avec la garde complète |
-| X9 | QR4 | règle de résolution des offres ; pertes, charge | avec la règle, aucune acceptation dont le proposant n'est plus débiteur |
-| X8 | QR4, QR5 | bail renouvelé, fixe ou contrôlé (`bail`, `bail-fixe`, `bail-ctrl`) contre transfert ; charge, échéance | sans contrôle d'admission, R > 0 au regard de l'échéance initiale ; avec, R = 0 |
+| calibration | — | real mode: latencies, decision times | sets Δ_com, Δ_plan, λ |
+| X1 | RQ5 | load ρ; scale N at fixed load | W > 0, R = 0; speculative has R > 0 |
+| X2 | RQ4, RQ5 | losses from 0 to 50 % | R = 0; U grows, W tends to strict |
+| X3 | RQ5 | deadline δ | R = 0 while H0 holds; fewer transfers |
+| X4 | RQ4 | non-cooperative agents, faults beyond Δ_pan, intrusions | R > 0, each rupture imputed to the debtor |
+| X5 | RQ5 | share of storekeepers (`BIN=distrib_sim`) | B above strict |
+| X6 | RQ3 | registry absent, simple or reliable; losses | the third party identifies the debtor with a reliable registry |
+| X7 | RQ2 | full, optimistic or lazy guard | R = 0 only with the full guard |
+| X8 | RQ4, RQ5 | renewed, fixed or controlled lease (`bail`, `bail-fixe`, `bail-ctrl`) vs transfer; load, deadline | without admission control, R > 0 w.r.t. the initial deadline; with it, R = 0 |
+| X9 | RQ4 | offer resolution rule; losses, load | with the rule, no acceptance whose proposer is no longer the debtor |
 
-Protocole : 100 graines par configuration, moyenne et IC à 95 %, mêmes
-graines pour tous les régimes ; toute exécution simulée est rejouable à
-partir de sa graine.
+Protocol: 100 seeds per configuration, mean and 95 % CI, same seeds for
+all regimes; every simulated run is replayable from its seed.
+
+## License
+
+GPL-3.0-or-later (see `LICENSE`).

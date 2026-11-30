@@ -4,15 +4,16 @@ project(relaxation_xp LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# gAgent : kit dist/ du dépôt local (find_package(gAgent)).
+# gAgent : kit dist/ produit par "cmake --install" dans gAgent, indiqué par
+# -DGAGENT_DIST=<gAgent>/dist (ou tout préfixe connu de find_package).
 # S-Planner : installé (/usr/local), trouvé par gAgent::gagent_splanner.
-set(GAGENT_DIST "$ENV{HOME}/Nextcloud/lab/gAgent/dist"
-    CACHE PATH "Répertoire dist/ de gAgent")
-list(APPEND CMAKE_PREFIX_PATH "${GAGENT_DIST}")
+set(GAGENT_DIST "" CACHE PATH "Répertoire dist/ de gAgent")
+if(GAGENT_DIST)
+    list(APPEND CMAKE_PREFIX_PATH "${GAGENT_DIST}")
+    set(CMAKE_BUILD_RPATH "${GAGENT_DIST}/lib")
+endif()
 
 find_package(gAgent 2.0 REQUIRED)
-
-set(CMAKE_BUILD_RPATH "${GAGENT_DIST}/lib")
 
 # Vérification de la chaîne : gAgent + S-Planner + analyse causale.
 add_executable(smoke src/xp/smoke.cpp)
