@@ -13,7 +13,8 @@ agent, messages ZeroMQ).
 
 - S-Planner 0.1 (<https://codeberg.org/hdd-robot/S-Planner>, révision
   `f7946a2`), installé avec `cmake --install` (`find_package(S-Planner)`).
-- gAgent 2.0 (<https://github.com/hdd-robot/gAgent>, révision `1372123`),
+- gAgent 2.0 (<https://codeberg.org/hdd-robot/gAgent>, révision `ae33e94`,
+  sous licence GPL-3.0 depuis la version 2.0.0),
   compilé avec `-DGAGENT_WITH_SPLANNER=ON` puis installé avec
   `cmake --install`, qui produit le kit `dist/` ; on l'indique avec
   `-DGAGENT_DIST=<gAgent>/dist`.

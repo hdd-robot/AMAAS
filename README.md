@@ -13,7 +13,8 @@ and **real mode** (one process per agent, ZeroMQ messages).
 
 - S-Planner 0.1 (<https://codeberg.org/hdd-robot/S-Planner>, revision
   `f7946a2`), installed with `cmake --install` (`find_package(S-Planner)`).
-- gAgent 2.0 (<https://github.com/hdd-robot/gAgent>, revision `1372123`),
+- gAgent 2.0 (<https://codeberg.org/hdd-robot/gAgent>, revision `ae33e94`,
+  under GPL-3.0 since version 2.0.0),
   built with `-DGAGENT_WITH_SPLANNER=ON` then installed with
   `cmake --install`, which produces the `dist/` kit; pass it with
   `-DGAGENT_DIST=<gAgent>/dist`.
