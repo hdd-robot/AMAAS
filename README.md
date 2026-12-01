@@ -4,7 +4,7 @@
 
 Experiment code for the article *When May an Agent Drop a Restoration
 Action? Epistemic Discharge and Guarantees for Absent Third Parties*
-(Section 9). Agents run on **gAgent** and plan with **S-Planner**, through
+(Section 7). Agents run on **gAgent** and plan with **S-Planner**, through
 `gAgent::gagent_splanner`. gAgent offers two modes for the same agent code:
 **simulation** (one process, virtual time, runs replayable from their seed)
 and **real mode** (one process per agent, ZeroMQ messages).
@@ -39,7 +39,7 @@ is the (R1)–(R3) test. Finally it validates the truncated plan, which is (A1).
 |---|---|
 | `casier_sim` | locker (X1–X4, X6–X8); simulation, or real mode with `--real <dir>` |
 | `distrib_sim` | dispenser (X5) |
-| `calibrage` | measures Δ_com and Δ_plan in real mode (Section 9.5) |
+| `calibrage` | measures Δ_com and Δ_plan in real mode (Section 7.3) |
 | `smoke` | end-to-end test of the planning chain |
 
 ### Locker (`casier_sim`)
@@ -133,7 +133,7 @@ results/        raw results (not versioned, except results/calib/)
 The raw results of the campaigns, the calibration measurements and the
 real-mode logs are archived on Zenodo (DOI given in the article).
 
-## Experiments (Section 9.7)
+## Experiments (Section 7)
 
 | Exp. | RQ | Varied parameter | Prediction |
 |---|---|---|---|

@@ -2,7 +2,7 @@
 
 # Expériences — retrait d'actions de restauration sous décharge épistémique
 
-Code des expériences de la section 9 de l'article. Les
+Code des expériences de la section 7 de l'article. Les
 agents tournent sur **gAgent** et planifient avec **S-Planner**, utilisé à
 travers `gAgent::gagent_splanner`. gAgent offre deux modes pour un même code
 d'agent : la **simulation** (un processus, temps virtuel, exécutions
@@ -38,7 +38,7 @@ retirable relativement au seul but propre, ce qui correspond au test
 |---|---|
 | `casier_sim` | casier (X1–X4, X6–X8) ; simulation, ou mode réel avec `--real <dossier>` |
 | `distrib_sim` | distributeur (X5) |
-| `calibrage` | mesure de Δ_com et Δ_plan en mode réel (section 9.5) |
+| `calibrage` | mesure de Δ_com et Δ_plan en mode réel (section 7.3) |
 | `smoke` | test de bout en bout de la chaîne de planification |
 
 ### Casier (`casier_sim`)
@@ -126,7 +126,7 @@ scripts/        campagnes, agrégation, figures, moniteur du mode réel, archive
 results/        résultats bruts (non versionnés, sauf results/calib/)
 ```
 
-## Expériences (section 9.7)
+## Expériences (section 7)
 
 | Exp. | QR | Paramètre varié | Prédiction |
 |---|---|---|---|
