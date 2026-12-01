@@ -102,7 +102,9 @@ def section(d, tag):
         for g in ['strict', 'need', 'avis']:
             put(f'{tag}.X3.delta{dl}.{g}.R', mean(where(x3, delta_s=dl, regime=g), 'ruptures'))
 
-    x4 = load(d, 'x4_defaillants.csv')
+    # X4a étudie la violation de H1 sans pertes : les lignes à 20 % de pertes
+    # du même fichier relèvent de la comparaison des registres (X6).
+    x4 = [r for r in load(d, 'x4_defaillants.csv') if float(r['loss']) == 0]
     for p in sorted({r['defect'] for r in x4}, key=float):
         for g in ['strict', 'need']:
             s = where(x4, defect=p, regime=g)
